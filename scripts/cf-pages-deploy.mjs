@@ -122,17 +122,24 @@ async function main() {
     BT_DASHBOARD_USER: { value: USER, type: 'plain_text' }
   };
   if (PASSWORD) envVars.BT_DASHBOARD_PASSWORD = { value: PASSWORD, type: 'secret_text' };
+  const kvNamespaces = {
+    BT_TORRENTS: { namespace_id: process.env.BT_TORRENTS_ID || '72f853bb710140fb9f56cac7d1cc574d' },
+    BT_TRACKERS: { namespace_id: process.env.BT_TRACKERS_ID || '0df9e05ca2f14e8f8c66c629c0ee540a' },
+    BT_ALERTS: { namespace_id: process.env.BT_ALERTS_ID || '1a3a135aec384a2498d983cc41d2a57a' }
+  };
+  const perEnv = { env_vars: envVars, kv_namespaces: kvNamespaces };
   project = await api('PATCH', `/accounts/${ACCOUNT}/pages/projects/${PROJECT}`, {
     deployment_configs: {
       production: {
-        env_vars: envVars,
+        ...perEnv,
         ...(project.deployment_configs && project.deployment_configs.production && project.deployment_configs.production.wrangler_config_hash
           ? { wrangler_config_hash: project.deployment_configs.production.wrangler_config_hash }
           : {})
-      }
+      },
+      preview: { ...perEnv }
     }
   });
-  log('project env vars set', PASSWORD ? '(dashboard password: enabled)' : '(dashboard password: NOT set)');
+  log('project env vars + KV bindings set', PASSWORD ? '(dashboard password: enabled)' : '(dashboard password: NOT set)');
 
   /* 3. prepare deployment directory: public assets + advanced-mode _worker.js */
   const deployDir = path.join(tmpdir(), `bt-pages-${Date.now()}`);
