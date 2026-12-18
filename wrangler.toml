@@ -5,8 +5,8 @@
 # For Cloudflare Pages use ./wrangler.pages.toml instead (a single Wrangler
 # config cannot contain both `main` and `pages_build_output_dir`).
 #
-# Replace the KV namespace `id`s with the real ones from:
-#   Dashboard -> Workers & Pages -> KV
+# KV namespace ids below are the production namespaces created for
+# bt-tracker (BT_TORRENTS / BT_TRACKERS / BT_ALERTS).
 
 name = "bt-tracker"
 main = "src/worker.js"
@@ -16,18 +16,17 @@ compatibility_date = "2024-01-01"
 BT_INTERVAL = "1800"
 BT_MIN_INTERVAL = "900"
 BT_TRACKER_ID = "bt-tracker"
+BT_ANNOUNCE_BUDGET_MS = "8000"
+BT_UPSTREAM_TIMEOUT_MS = "2500"
 
 [[kv_namespaces]]
 binding = "BT_TORRENTS"
-id = "bt_torrents"
-preview_id = "bt_torrents_preview"
+id = "72f853bb710140fb9f56cac7d1cc574d"
 
 [[kv_namespaces]]
 binding = "BT_TRACKERS"
-id = "bt_trackers"
-preview_id = "bt_trackers_preview"
+id = "0df9e05ca2f14e8f8c66c629c0ee540a"
 
 [[kv_namespaces]]
 binding = "BT_ALERTS"
-id = "bt_alerts"
-preview_id = "bt_alerts_preview"
+id = "1a3a135aec384a2498d983cc41d2a57a"

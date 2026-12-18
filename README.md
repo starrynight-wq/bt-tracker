@@ -246,6 +246,12 @@ Cloudflare Workers 将你的 Tracker 部署到全球边缘节点，访问速度�
    wrangler deploy
    ```
 
+   > 没有安装 Wrangler 时，也可以用仓库自带的 API 部署脚本（无需额外依赖）：
+   > ```bash
+   > CF_TOKEN=<api-token> CF_ACCOUNT=<account-id> npm run deploy:cf-api
+   > ```
+   > 脚本会自动创建缺失的 KV 命名空间、上传 Worker、绑定 KV/环境变量并做一次冒烟检查。
+
 4. **访问**
    - 部署成功后，会显示 `https://bt-tracker.<你的子域>.workers.dev`
    - 管理面板：`https://bt-tracker.<你的子域>.workers.dev/dashboard`

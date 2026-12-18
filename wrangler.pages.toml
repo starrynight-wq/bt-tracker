@@ -16,15 +16,17 @@ compatibility_date = "2024-01-01"
 BT_INTERVAL = "1800"
 BT_MIN_INTERVAL = "900"
 BT_TRACKER_ID = "bt-tracker"
+BT_ANNOUNCE_BUDGET_MS = "8000"
+BT_UPSTREAM_TIMEOUT_MS = "2500"
 
 [[kv_namespaces]]
 binding = "BT_TORRENTS"
-id = "bt_torrents"
+id = "72f853bb710140fb9f56cac7d1cc574d"
 
 [[kv_namespaces]]
 binding = "BT_TRACKERS"
-id = "bt_trackers"
+id = "0df9e05ca2f14e8f8c66c629c0ee540a"
 
 [[kv_namespaces]]
 binding = "BT_ALERTS"
-id = "bt_alerts"
+id = "1a3a135aec384a2498d983cc41d2a57a"

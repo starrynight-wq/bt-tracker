@@ -11,6 +11,7 @@
     "test": "node scripts/test.mjs",
     "smoke": "node scripts/e2e-smoke.mjs",
     "deploy:cf": "wrangler deploy",
+    "deploy:cf-api": "node scripts/cf-deploy.mjs",
     "deploy:pages": "wrangler pages deploy --config wrangler.pages.toml"
   },
   "engines": {
