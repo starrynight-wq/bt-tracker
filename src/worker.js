@@ -115,12 +115,22 @@ async function adminHandler(request, tracker, url) {
       return json({ ok: false, error: 'method not allowed' }, 405);
     }
 
-    // batch import upstream trackers: { trackers: [url | {url,enabled,note}] }
+    // batch import upstream trackers:
+    //   { trackers: [url | {url,enabled,note}], merge? }
+    //   { url: "https://.../trackers_best.txt", merge? }  (plain-text tracker list)
+    //   { urls: ["https://...", ...], merge? }
     if (path === '/admin/trackers/import') {
       if (method !== 'POST') return json({ ok: false, error: 'method not allowed' }, 405);
-      const list = Array.isArray(body) ? body : (body && Array.isArray(body.trackers) ? body.trackers : null);
-      if (!list) return json({ ok: false, error: 'invalid format: trackers must be an array' }, 400);
       const merge = query.merge !== 'false' && !(body && body.merge === false);
+      const sourceUrls = body && (Array.isArray(body.urls)
+        ? body.urls
+        : (typeof body.url === 'string' ? [body.url] : []));
+      if (sourceUrls.length > 0) {
+        const r = await tracker.importTrackersFromUrls(sourceUrls, { merge });
+        return json(r, r.ok ? 200 : 400);
+      }
+      const list = Array.isArray(body) ? body : (body && Array.isArray(body.trackers) ? body.trackers : null);
+      if (!list) return json({ ok: false, error: 'invalid format: trackers or url required' }, 400);
       return json(await tracker.importTrackers(list, { merge }));
     }
 

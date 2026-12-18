@@ -11,7 +11,8 @@
 | ⏱️ **预算驱动并发聚合** | 上游查询并发且受 8s 预算约束；平台差异由 adapter 注入（Node 受控并发 / Cloudflare 单轮 ≤40 上游）；死上游不会拖垮整体响应 |
 | 🖥️ **网页管理面板** | `/dashboard` 提供可视化管理：统计卡片、外部 tracker 列表、种子列表、用量提醒 |
 | 📅 **今日 Tracker 使用情况** | 面板自动刷新，只显示当天成功使用过的外部 tracker（含最后使用时间），并提供全部 tracker 的使用状态徽标 |
-| 📥 **批量导入 / 获取 Tracker List** | 面板支持一次粘贴多行 tracker URL 批量导入；可一键复制已启用 tracker 列表或导出 `trackers.json` / `trackers.txt` |
+| 📥 **Tracker List URL 批量导入** | 支持从纯文本 Tracker List URL（每行一个 tracker，如 ngosang/trackerslist 的 `trackers_best.txt`）一次性获取并导入；也可手动粘贴多行 URL |
+| 📋 **Tracker List 导出** | 一键复制已启用 tracker 列表，或导出 `trackers.json` / `trackers.txt` |
 | 🔐 **Dashboard 密码鉴权** | 配置密码后，`/dashboard` 与全部 `/admin/*` 接口使用 HTTP Basic Auth 保护；`/announce`、`/scrape`、`/stats` 保持公开 |
 | 🔔 **用量提醒 (Alerts)** | 可为 `peers` / `torrents` / `announces` / `scrapes` 设定阈值，超过时通过 Webhook 或日志通知 |
 | 📦 **导入/导出** | 管理后台支持 JSON 格式的种子/peer 状态导出与导入（支持 `?merge=false`） |
@@ -36,6 +37,7 @@ bt-tracker/
 │   │   ├── common.js       # 上游请求公共实现（并发池、超时、bencode 解析、udp 过滤）
 │   │   ├── node.js         # Node/Replit adapter（受控并发 20-30）
 │   │   └── cloudflare.js   # Cloudflare adapter（单次 ≤40 上游、≤6 连接、跳过 udp）
+│   ├── tracker-list.js     # 纯文本 Tracker List URL 抓取与解析（批量导入用）
 │   ├── server.js           # Node.js HTTP 服务器入口（Replit）
 │   ├── worker.js           # Cloudflare Workers 入口（CLI / Git 部署）
 │   ├── auth.js             # Dashboard/Admin HTTP Basic 鉴权（Workers 与 Node 共用）
@@ -433,7 +435,7 @@ d8:completei<数量>e10:incompletei<数量>e8:intervali<秒数>e12:min intervali
 | `POST` | `/admin/trackers` | 添加外部 tracker `{url, enabled?, note?}` |
 | `PATCH` | `/admin/trackers/<url>` | 修改外部 tracker `{enabled?, note?}` |
 | `DELETE` | `/admin/trackers/<url>` | 删除外部 tracker |
-| `POST` | `/admin/trackers/import` | 批量导入外部 tracker `{trackers:[url \| {url,enabled?,note?}], merge?}` |
+| `POST` | `/admin/trackers/import` | 批量导入：`{trackers:[url \| {url,enabled?,note?}]}` 或 `{url:"https://.../trackers_best.txt"}`（也支持 `urls` 数组） |
 | `GET` | `/admin/trackers/export` | 导出 tracker 列表：默认 JSON；`?format=txt` 每行一个 URL（`?all=1` 含禁用） |
 | `GET` | `/admin/alerts` | 列出所有提醒规则 |
 | `POST` | `/admin/alerts` | 添加提醒规则 |
@@ -477,9 +479,31 @@ d8:completei<数量>e10:incompletei<数量>e8:intervali<秒数>e12:min intervali
 - 非法 `date`（不是 `YYYY-MM-DD` 或日期不存在）返回 HTTP 400 与 `{ "ok": false, "error": "invalid date, expected YYYY-MM-DD" }`。
 - 每次成功的上游 announce 合并都会调用 `touchTracker` 更新该字段。
 
-#### 批量导入 / 获取 Tracker List
+#### 批量导入 / Tracker List
 
-**批量导入** `POST /admin/trackers/import`：
+**从 Tracker List URL 导入**（推荐）`POST /admin/trackers/import`：
+
+Tracker List 是纯文本文件，每行一个 tracker announce URL，例如
+[ngosang/trackerslist](https://github.com/ngosang/trackerslist) 的
+`https://cdn.jsdelivr.net/gh/ngosang/trackerslist@master/trackers_best.txt`。
+
+```json
+{
+  "url": "https://cdn.jsdelivr.net/gh/ngosang/trackerslist@master/trackers_best.txt",
+  "merge": true
+}
+```
+
+也可以一次传多个来源：`{ "urls": ["https://.../trackers_best.txt", "https://.../trackers_all.txt"] }`。
+
+- 服务端并发抓取来源（最多 5 个，每个 8s 超时、最大 1 MiB），按行解析（忽略空行、`#`/`;` 注释、去重）；
+- 解析出的 URL 走与手动导入相同的校验：只接受 `http://` / `https://`，`udp://` / `wss://` 等会进入 `invalid`（原因会写明）；
+- 返回字段在手动导入基础上增加：`fetched`（列表解析出的 URL 数）、`sources`（每个来源的 `{url, ok, bytes?, parsed, added?, error?}`）、`truncated`；
+- 某个来源失败不影响其他来源；全部失败时返回 HTTP 400 与 `{ ok:false, error, sources }`；
+- 单次最多导入 1000 个 URL；已存在 URL 默认更新，`merge:false` (`?merge=false`) 时跳过；
+- 该接口属于 `/admin/*`，建议开启 Dashboard 密码鉴权；服务端只抓取 http(s) 来源，并限制每来源 8s / 1 MiB。
+
+**手动粘贴批量导入**：同样的 `POST /admin/trackers/import`，请求体改为数组：
 
 ```json
 {
@@ -492,12 +516,10 @@ d8:completei<数量>e10:incompletei<数量>e8:intervali<秒数>e12:min intervali
 }
 ```
 
-- 数组元素可以是字符串 URL 或 `{url, enabled?, note?}` 对象；
 - 返回 `{ ok, imported, updated, skipped, invalid: [{url, reason}], total }`；
-- 同一批内重复 URL 会跳过；已存在的 URL 默认更新（`merge:false` 或 `?merge=false` 时跳过）；
-- 只接受 `http://` / `https://`；`udp://` 和非法 URL 会进入 `invalid` 并跳过。
+- 同一批内重复 URL 会跳过；已存在的 URL 默认更新。
 
-**获取列表** `GET /admin/trackers/export`：
+**导出列表** `GET /admin/trackers/export`：
 
 - 默认返回 JSON（`Content-Disposition: attachment; filename="trackers.json"`），包含 `url/enabled/note/addedAt/lastUsedAt`；
 - `?format=txt` 返回每行一个 URL 的纯文本（默认仅启用项；`?all=1` 包含禁用项），适合直接复制给客户端。
@@ -531,6 +553,11 @@ curl -X POST http://你的-tracker/admin/trackers/import \
   -H 'Content-Type: application/json' \
   -d '{"trackers":["http://tracker1.example.com:6969/announce",{"url":"http://tracker2.example.com:6969/announce","note":"备用"}]}'
 
+# 从 Tracker List URL 导入（纯文本，每行一个 tracker URL）
+curl -u admin:你的密码 -X POST http://你的-tracker/admin/trackers/import \
+  -H 'Content-Type: application/json' \
+  -d '{"url":"https://cdn.jsdelivr.net/gh/ngosang/trackerslist@master/trackers_best.txt"}'
+
 # 获取 tracker 列表（纯文本，每行一个 URL）
 curl -u admin:你的密码 http://你的-tracker/admin/trackers/export?format=txt
 
@@ -560,8 +587,8 @@ curl -X POST http://你的-tracker/admin/import -H 'Content-Type: application/js
 
 - **统计卡片**：种子数、Peer 数、上报次数、抓取次数、外部 tracker 数、运行时间
 - **外部 tracker 管理**：添加、启用/禁用、删除上游 tracker
-- **批量导入**：点击「📥 批量导入」，每行粘贴一个 URL（支持 `URL | 备注`），一次导入多个 tracker
-- **获取 Tracker List**：点击「📋 获取 Tracker List」，查看/复制已启用 URL 列表，或下载 `trackers.json`
+- **批量导入**：点击「📥 批量导入」，可从 Tracker List URL（纯文本，每行一个 tracker，例如 ngosang 的 `trackers_best.txt`）直接获取并导入；也可手动粘贴多行 URL（支持 `URL | 备注`）
+- **导出 / 复制 Tracker List**：点击「📋 导出 / 复制 Tracker List」，查看/复制已启用 URL 列表，或下载 `trackers.json`
 - **用量提醒**：添加/编辑/删除提醒规则，查看最后触发时间
 - **种子列表**：查看所有已记录种子的 info hash、peer 数、完成数、时间
 - **追踪器链接（今日使用）**：新增「📅 今日使用的外部 Tracker」区块，**只显示今天成功使用过的外部 tracker**，每 30 秒自动刷新并显示最后更新时间

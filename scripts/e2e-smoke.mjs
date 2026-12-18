@@ -23,6 +23,7 @@ import { encode, decodeSync } from '../src/bencode.js';
 const PORT = Number(process.env.SMOKE_PORT || 31999);
 const UPSTREAM_PORT = Number(process.env.SMOKE_UPSTREAM_PORT || 31998);
 const HANG_PORT = Number(process.env.SMOKE_HANG_PORT || 31997);
+const LIST_PORT = Number(process.env.SMOKE_LIST_PORT || 31996);
 const BASE = `http://127.0.0.1:${PORT}`;
 const ANNOUNCE_BUDGET_MS = 1200;
 const UPSTREAM_TIMEOUT_MS = 800;
@@ -46,6 +47,18 @@ hangingUpstream.on('connection', (socket) => {
   socket.on('close', () => hangSockets.delete(socket));
 });
 await new Promise((resolve) => hangingUpstream.listen(HANG_PORT, '127.0.0.1', resolve));
+
+/* ---- plain-text tracker list server (ngosang/trackerslist style) ---- */
+const trackerListServer = createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end([
+    '# smoke tracker list',
+    'http://list-tracker.example/announce',
+    'udp://udp-tracker.example:80/announce',
+    ''
+  ].join('\n'));
+});
+await new Promise((resolve) => trackerListServer.listen(LIST_PORT, '127.0.0.1', resolve));
 
 /* ---- configure and start the tracker server (import starts it) ---- */
 process.env.PORT = String(PORT);
@@ -83,6 +96,7 @@ async function waitReady(url) {
 function cleanup(code) {
   try { upstream.close(); } catch {}
   try { hangingUpstream.close(); } catch {}
+  try { trackerListServer.close(); } catch {}
   for (const socket of hangSockets) { try { socket.destroy(); } catch {} }
   process.exit(code);
 }
@@ -98,7 +112,8 @@ try {
   const html = await dashRes.text();
   assert.match(html, /今日使用的外部 Tracker/);
   assert.match(html, /批量导入/);
-  assert.match(html, /获取 Tracker List/);
+  assert.match(html, /导出 \/ 复制 Tracker List/);
+  assert.match(html, /从 URL 导入/);
 
   /* add the fake upstream tracker + two black-holed upstreams */
   let res = await adminFetch('/admin/trackers', {
@@ -168,16 +183,30 @@ try {
   assert.equal(exportJson.ok, true);
   assert.ok(exportJson.count >= 5);
 
+  /* import from a remote plain-text Tracker List URL (ngosang/trackerslist style) */
+  const listImportRes = await adminFetch('/admin/trackers/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url: `http://127.0.0.1:${LIST_PORT}/trackers_best.txt` })
+  });
+  assert.equal(listImportRes.status, 200);
+  const listImport = await listImportRes.json();
+  assert.equal(listImport.ok, true);
+  assert.equal(listImport.fetched, 2, 'two URL lines parsed from the tracker list');
+  assert.equal(listImport.imported, 1, 'only http(s) entries imported');
+  assert.equal(listImport.invalid.length, 1, 'udp:// entry reported as invalid');
+  assert.match(listImport.invalid[0].reason, /udp/);
+
   // unauthenticated admin calls stay blocked
   assert.equal((await fetch(`${BASE}/admin/trackers`)).status, 401);
 
   /* stats reflect the usage */
   const stats = await (await fetch(`${BASE}/stats`)).json();
   assert.equal(stats.ok, true);
-  assert.equal(stats.trackers, 5);
+  assert.equal(stats.trackers, 6);
   assert.ok(stats.stats.announces >= 1);
 
-  console.log('[smoke] OK: auth + budget-bounded announce + batch import/export + tracker-links filters');
+  console.log('[smoke] OK: auth + budget-bounded announce + batch import + tracker-list URL import/export');
   cleanup(0);
 } catch (e) {
   console.error('[smoke] FAILED:', e);

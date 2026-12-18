@@ -232,4 +232,32 @@ for (const [name, impl] of [['worker.js', worker], ['worker-bundle.js', bundle]]
     const allText = await res.text();
     assert.equal(allText.split('\n').filter(Boolean).length, 2);
   });
+
+  test(`${name}: /admin/trackers/import can fetch a plain-text tracker list URL`, async () => {
+    const env = makeEnv();
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (url) => {
+      assert.match(String(url), /trackers_best\.txt/);
+      return new Response(
+        '# tracker list\nhttp://list1.example/announce\nudp://list2.example:80/announce\n',
+        { status: 200, headers: { 'Content-Type': 'text/plain' } }
+      );
+    };
+    try {
+      const res = await impl.fetch(request('https://tracker.test/admin/trackers/import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: 'https://cdn.example/trackers_best.txt' })
+      }), env);
+      assert.equal(res.status, 200);
+      const data = await res.json();
+      assert.equal(data.ok, true);
+      assert.equal(data.imported, 1);
+      assert.equal(data.fetched, 2);
+      assert.equal(data.invalid.length, 1);
+      assert.match(data.invalid[0].reason, /udp/);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+  });
 }

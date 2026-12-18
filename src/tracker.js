@@ -51,6 +51,12 @@
 
 import { encode, encodeStr } from './bencode.js';
 import { serializeTorrent, deserializeTorrent } from './store.js';
+import {
+  fetchTrackerLists,
+  parseTrackerListText,
+  MAX_TRACKER_LIST_SOURCES,
+  MAX_TRACKER_LIST_URLS
+} from './tracker-list.js';
 
 const DEFAULT_INTERVAL = 1800;   // 30 min
 const DEFAULT_MIN_INTERVAL = 900; // 15 min
@@ -459,6 +465,72 @@ export class Tracker {
       }
     }
     return { ok: true, imported, updated, skipped, invalid, total: input.length };
+  }
+
+  /*
+   * Batch import from one or more plain-text "tracker list" URLs
+   * (one announce URL per line, e.g. ngosang/trackerslist trackers_best.txt).
+   *
+   * Sources are fetched concurrently (bounded by MAX_TRACKER_LIST_SOURCES and
+   * an 8s timeout each); parsed URLs then go through the same validation /
+   * import path as manual batch import. Only http(s) trackers are usable by the
+   * aggregation adapters, so udp:// lines are reported in `invalid`.
+   *
+   * options:
+   *   merge    - update existing trackers (default true)
+   *   fetchImpl - injectable fetch (tests)
+   *
+   * Returns { ok, imported, updated, skipped, invalid, total, fetched,
+   *           sources: [{url, ok, parsed, added, bytes?, error?}], truncated }
+   */
+  async importTrackersFromUrls(sourceUrls, { merge = true, fetchImpl } = {}) {
+    const sources = (Array.isArray(sourceUrls) ? sourceUrls : [sourceUrls])
+      .filter((u) => typeof u === 'string' && u.trim())
+      .map((u) => u.trim())
+      .slice(0, MAX_TRACKER_LIST_SOURCES);
+    if (sources.length === 0) {
+      return { ok: false, error: 'no tracker-list source URLs provided' };
+    }
+
+    const settled = await fetchTrackerLists(sources, fetchImpl ? { fetchImpl } : {});
+    const summaries = [];
+    const candidates = [];
+    const seen = new Set();
+    let fetched = 0;
+
+    for (let i = 0; i < sources.length; i++) {
+      const outcome = settled[i];
+      const source = sources[i];
+      const result = outcome && outcome.status === 'fulfilled' ? outcome.value : null;
+      if (!result || !result.ok) {
+        summaries.push({ url: source, ok: false, error: (result && result.error) || 'fetch failed' });
+        continue;
+      }
+      const parsed = parseTrackerListText(result.text);
+      fetched += parsed.length;
+      let added = 0;
+      for (const url of parsed) {
+        if (seen.has(url)) continue;
+        seen.add(url);
+        candidates.push(url);
+        added++;
+      }
+      summaries.push({ url: source, ok: true, bytes: result.bytes, parsed: parsed.length, added });
+    }
+
+    if (summaries.every((s) => !s.ok)) {
+      return { ok: false, error: 'failed to fetch tracker list', sources: summaries };
+    }
+
+    const truncated = candidates.length > MAX_TRACKER_LIST_URLS;
+    const imported = await this.importTrackers(candidates.slice(0, MAX_TRACKER_LIST_URLS), { merge });
+    return {
+      ...imported,
+      fetched,
+      truncated,
+      sourceCount: sources.length,
+      sources: summaries
+    };
   }
 
   /* Export all upstream trackers (JSON-friendly shape). */

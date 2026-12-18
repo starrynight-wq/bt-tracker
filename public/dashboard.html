@@ -144,20 +144,27 @@
 
     <div class="toolbar">
       <button class="btn btn-sm" onclick="toggleBulkImport()">📥 批量导入</button>
-      <button class="btn btn-sm" onclick="showTrackerList()">📋 获取 Tracker List</button>
+      <button class="btn btn-sm" onclick="showTrackerList()">📋 导出 / 复制 Tracker List</button>
     </div>
 
     <div id="bulkImportBox" class="bulk-box">
-      <div class="bulk-hint">每行一个 tracker URL（http/https），可写 <code>URL | 备注</code>；以 # 开头的行会被忽略。</div>
+      <div class="bulk-hint">方式一：从 Tracker List URL 获取纯文本列表并导入（每行一个 URL），例如
+        <code>https://cdn.jsdelivr.net/gh/ngosang/trackerslist@master/trackers_best.txt</code>
+      </div>
+      <div class="form-row" style="grid-template-columns: 1fr auto; margin-bottom:14px;">
+        <input type="text" id="trackerListUrlInput" placeholder="https://.../trackers_best.txt">
+        <button class="btn btn-primary btn-sm" onclick="importTrackersFromUrl()">从 URL 导入</button>
+      </div>
+      <div class="bulk-hint">方式二：手动粘贴，每行一个 tracker URL（http/https），可写 <code>URL | 备注</code>；以 # 开头的行会被忽略。</div>
       <textarea id="bulkImportText" placeholder="http://tracker1.example.com:6969/announce&#10;http://tracker2.example.com:6969/announce | 备用上游"></textarea>
       <div class="bulk-actions">
-        <button class="btn btn-primary btn-sm" onclick="importTrackers()">导入</button>
+        <button class="btn btn-primary btn-sm" onclick="importTrackers()">导入粘贴内容</button>
         <button class="btn btn-sm" onclick="toggleBulkImport()">取消</button>
       </div>
     </div>
 
     <div id="trackerListBox" class="bulk-box">
-      <div class="bulk-hint">已启用的 tracker 列表（每行一个 URL），可直接复制给 BitTorrent 客户端或下载 JSON。</div>
+      <div class="bulk-hint">当前已启用的 tracker 列表（导出/复制，不是从远程获取），每行一个 URL，可直接复制给 BitTorrent 客户端或下载 JSON。</div>
       <textarea id="trackerListText" readonly></textarea>
       <div class="bulk-actions">
         <button class="btn btn-primary btn-sm" onclick="copyTrackerList()">复制列表</button>
@@ -228,8 +235,9 @@ async function api(path, opts = {}) {
     headers: { 'Content-Type': 'application/json', ...opts.headers },
     ...opts
   });
-  if (!res.ok) throw new Error('HTTP ' + res.status);
-  return res.json();
+  const data = await res.json().catch(() => null);
+  if (!res.ok) throw new Error((data && data.error) || ('HTTP ' + res.status));
+  return data;
 }
 
 async function loadStats() {
@@ -402,6 +410,37 @@ async function importTrackers() {
     loadTrackers();
     loadStats();
   } catch (e) { toast('批量导入失败: ' + e.message, false); }
+}
+
+/* 从远程 Tracker List（纯文本，每行一个 URL）获取并导入。 */
+async function importTrackersFromUrl() {
+  const raw = document.getElementById('trackerListUrlInput').value.trim();
+  if (!raw) { toast('请输入 Tracker List URL', false); return; }
+  const urls = raw.split(/[\s,]+/).filter(Boolean);
+  try {
+    const r = await api('/admin/trackers/import', {
+      method: 'POST',
+      body: JSON.stringify({ urls, merge: true })
+    });
+    const changed = (r.imported || 0) + (r.updated || 0);
+    let msg = `Tracker List 导入：新增 ${r.imported || 0}，更新 ${r.updated || 0}，跳过 ${r.skipped || 0}`;
+    if (r.fetched !== undefined) msg += `（从列表解析 ${r.fetched} 条）`;
+    if (r.invalid && r.invalid.length) msg += `，无效 ${r.invalid.length}`;
+    if (r.truncated) msg += '，已截断';
+    toast(msg, changed > 0 || (r.skipped || 0) > 0);
+    if (r.sources && r.sources.some((s) => !s.ok)) {
+      console.warn('[url import] failed sources:', r.sources.filter((s) => !s.ok));
+    }
+    if (r.invalid && r.invalid.length) {
+      console.warn('[url import] invalid trackers:', r.invalid.slice(0, 20));
+    }
+    if (changed > 0 || (r.skipped || 0) > 0) {
+      document.getElementById('trackerListUrlInput').value = '';
+      document.getElementById('bulkImportBox').classList.remove('show');
+      loadTrackers();
+      loadStats();
+    }
+  } catch (e) { toast('URL 导入失败: ' + e.message, false); }
 }
 
 async function showTrackerList() {

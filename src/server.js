@@ -126,7 +126,10 @@ const server = createServer(async (req, res) => {
       }
       return;
     }
-    // batch import upstream trackers: { trackers: [url | {url,enabled,note}] }
+    // batch import upstream trackers:
+    //   { trackers: [url | {url,enabled,note}], merge? }
+    //   { url: "https://.../trackers_best.txt", merge? }  (plain-text tracker list)
+    //   { urls: ["https://...", ...], merge? }
     if (path === '/admin/trackers/import') {
       if (method !== 'POST') {
         send(405, JSON.stringify({ ok: false, error: 'method not allowed' }), 'application/json');
@@ -137,12 +140,20 @@ const server = createServer(async (req, res) => {
         send(400, JSON.stringify({ ok: false, error: 'invalid json' }), 'application/json');
         return;
       }
-      const list = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.trackers) ? parsed.trackers : null);
-      if (!list) {
-        send(400, JSON.stringify({ ok: false, error: 'invalid format: trackers must be an array' }), 'application/json');
+      const merge = query.merge !== 'false' && !(parsed && parsed.merge === false);
+      const sourceUrls = parsed && (Array.isArray(parsed.urls)
+        ? parsed.urls
+        : (typeof parsed.url === 'string' ? [parsed.url] : []));
+      if (sourceUrls.length > 0) {
+        const r = await tracker.importTrackersFromUrls(sourceUrls, { merge });
+        send(r.ok ? 200 : 400, JSON.stringify(r), 'application/json');
         return;
       }
-      const merge = query.merge !== 'false' && !(parsed && parsed.merge === false);
+      const list = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.trackers) ? parsed.trackers : null);
+      if (!list) {
+        send(400, JSON.stringify({ ok: false, error: 'invalid format: trackers or url required' }), 'application/json');
+        return;
+      }
       const r = await tracker.importTrackers(list, { merge });
       send(200, JSON.stringify(r), 'application/json');
       return;
