@@ -165,6 +165,19 @@ export class KvStore extends Store {
      * on the first read (see _readTrackers); old keys are left in place.
      */
     this._trackersKey = prefix + '__trackers__';
+    /*
+     * In-memory fallback used when the legacy->single-document migration cannot
+     * be persisted (e.g. Cloudflare free-plan daily write quota is exhausted).
+     * Reads keep working from this cache until the next UTC midnight, instead
+     * of repeating the expensive legacy scan on every request.
+     */
+    this._legacyCache = null; // { map: Map, until: number }
+  }
+
+  _nextUtcMidnight() {
+    const now = new Date();
+    const midnight = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + 1, 0, 0, 0, 0);
+    return midnight;
   }
 
   _k(key) { return this._prefix + key; }
@@ -213,8 +226,12 @@ export class KvStore extends Store {
   async _readTrackers({ writeEmptyMarker = false } = {}) {
     const empty = { map: new Map(), migrated: false };
     if (!this._trackersNS) return empty;
+    if (this._legacyCache && Date.now() < this._legacyCache.until) {
+      return { map: this._legacyCache.map, migrated: false, cached: true };
+    }
     const raw = await this._trackersNS.get(this._trackersKey);
     if (raw !== null && raw !== undefined) {
+      this._legacyCache = null;
       return { map: this._parseTrackers(raw), migrated: false };
     }
 
@@ -232,9 +249,21 @@ export class KvStore extends Store {
       } catch { /* skip malformed legacy entry */ }
     }
     if (map.size > 0) {
-      // one write to compact the legacy keys; old keys are ignored afterwards
-      await this._trackersNS.put(this._trackersKey, this._serializeTrackers(map));
-      return { map, migrated: true };
+      // One write compacts the legacy keys; old keys are ignored afterwards.
+      try {
+        await this._trackersNS.put(this._trackersKey, this._serializeTrackers(map));
+        this._legacyCache = null;
+        return { map, migrated: true };
+      } catch (e) {
+        /*
+         * Cloudflare free plan: the daily write quota may already be exhausted
+         * (KV error 10048). Do not fail reads; serve the migrated map from this
+         * isolate until the quota resets, then persist it on a later read.
+         */
+        console.error('[tracker] tracker migration write failed (will retry after quota reset)', e && (e.message || e));
+        this._legacyCache = { map, until: this._nextUtcMidnight() };
+        return { map, migrated: false, cached: true };
+      }
     }
 
     /*

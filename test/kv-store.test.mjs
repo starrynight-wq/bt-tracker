@@ -172,3 +172,41 @@ test('KvStore works with the default MemoryStore for non-KV use', async () => {
   assert.equal(r.imported, 2);
   assert.equal((await store.getTrackers()).size, 2);
 });
+
+test('legacy migration still serves reads when the KV write quota is exhausted', async () => {
+  const { store, trackers } = makeKvStore();
+  for (let i = 0; i < 3; i++) {
+    trackers.map.set(`bt:http://legacy${i}.example/announce`, JSON.stringify({
+      url: `http://legacy${i}.example/announce`,
+      enabled: true,
+      addedAt: i
+    }));
+  }
+
+  // Simulate Cloudflare free-plan error 10048: every document write is rejected.
+  const realPut = trackers.put.bind(trackers);
+  let documentWrites = 0;
+  trackers.put = async (key, value) => {
+    if (key === 'bt:__trackers__') {
+      documentWrites++;
+      throw new Error('KV PUT failed: 429 your account has reached the free usage limit (10048)');
+    }
+    return realPut(key, value);
+  };
+
+  trackers.resetOps();
+  const first = await store.getTrackers();
+  assert.equal(first.size, 3, 'read must succeed even if migration cannot be persisted');
+  assert.equal(documentWrites, 1, 'migration attempted exactly one document write');
+  assert.equal(trackers.ops.list, 1);
+  assert.equal(trackers.ops.get, 4, 'one document probe + three legacy gets');
+
+  // The migrated map is cached in-memory until the quota resets, so reads do
+  // not repeat the expensive legacy scan.
+  trackers.resetOps();
+  const second = await store.getTrackers();
+  assert.equal(second.size, 3);
+  assert.equal(documentWrites, 1, 'cached migration must not retry the write');
+  assert.equal(trackers.ops.list, 0);
+  assert.equal(trackers.ops.get, 0);
+});
