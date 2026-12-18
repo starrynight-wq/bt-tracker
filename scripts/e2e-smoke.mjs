@@ -55,8 +55,19 @@ process.env.ALERTS_PATH = path.join(tmp, 'alerts.json');
 process.env.DASHBOARD_PATH = path.resolve('public', 'dashboard.html');
 process.env.TRACKER_ANNOUNCE_BUDGET_MS = String(ANNOUNCE_BUDGET_MS);
 process.env.TRACKER_UPSTREAM_TIMEOUT_MS = String(UPSTREAM_TIMEOUT_MS);
+// Enable dashboard auth for the smoke test (admin endpoints must be protected).
+process.env.DASHBOARD_PASSWORD = 'smoke-pass';
+process.env.DASHBOARD_USER = 'admin';
 
 await import('../src/server.js');
+
+const AUTH_HEADER = 'Basic ' + Buffer.from('admin:smoke-pass').toString('base64');
+function adminFetch(pathAndQuery, opts = {}) {
+  return fetch(BASE + pathAndQuery, {
+    ...opts,
+    headers: { ...(opts.headers || {}), Authorization: AUTH_HEADER }
+  });
+}
 
 async function waitReady(url) {
   for (let i = 0; i < 60; i++) {
@@ -79,19 +90,25 @@ function cleanup(code) {
 try {
   await waitReady(`${BASE}/stats`);
 
-  /* dashboard is served */
-  const html = await (await fetch(`${BASE}/dashboard`)).text();
+  /* dashboard requires auth */
+  let dashRes = await fetch(`${BASE}/dashboard`);
+  assert.equal(dashRes.status, 401, 'dashboard must require auth when DASHBOARD_PASSWORD is set');
+  dashRes = await adminFetch('/dashboard');
+  assert.equal(dashRes.status, 200);
+  const html = await dashRes.text();
   assert.match(html, /今日使用的外部 Tracker/);
+  assert.match(html, /批量导入/);
+  assert.match(html, /获取 Tracker List/);
 
   /* add the fake upstream tracker + two black-holed upstreams */
-  let res = await fetch(`${BASE}/admin/trackers`, {
+  let res = await adminFetch('/admin/trackers', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ url: `http://127.0.0.1:${UPSTREAM_PORT}/announce`, enabled: true, note: 'e2e' })
   });
   assert.equal(res.status, 200);
   for (const i of [1, 2]) {
-    res = await fetch(`${BASE}/admin/trackers`, {
+    res = await adminFetch('/admin/trackers', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ url: `http://127.0.0.1:${HANG_PORT}/announce?dead=${i}`, enabled: true, note: 'black-hole' })
@@ -100,7 +117,7 @@ try {
   }
 
   /* before any announce: not used today */
-  let links = await (await fetch(`${BASE}/admin/tracker-links`)).json();
+  let links = await (await adminFetch('/admin/tracker-links')).json();
   assert.equal(links.ok, true);
   assert.equal(links.trackers.length, 3);
   assert.equal(links.trackers.every((t) => t.usedToday === false), true);
@@ -117,28 +134,50 @@ try {
   const peers = announceBody.peers;
   assert.ok(peers instanceof Uint8Array && peers.length >= 6, 'healthy upstream peers must be merged into the response');
 
-  links = await (await fetch(`${BASE}/admin/tracker-links`)).json();
+  links = await (await adminFetch('/admin/tracker-links')).json();
   const byUrl = new Map(links.trackers.map((t) => [t.url, t]));
   assert.equal(byUrl.get(`http://127.0.0.1:${UPSTREAM_PORT}/announce`).usedToday, true, 'healthy tracker should be marked as used');
   assert.equal(typeof links.date, 'string');
 
   /* enabled=all and date filtering */
-  const all = await (await fetch(`${BASE}/admin/tracker-links?enabled=all`)).json();
+  const all = await (await adminFetch('/admin/tracker-links?enabled=all')).json();
   assert.equal(all.trackers.length, 3);
-  const past = await (await fetch(`${BASE}/admin/tracker-links?date=2000-01-01`)).json();
+  const past = await (await adminFetch('/admin/tracker-links?date=2000-01-01')).json();
   assert.equal(past.ok, true);
   assert.equal(past.date, '2000-01-01');
   assert.equal(past.trackers.every((t) => t.usedToday === false), true);
-  const badDate = await fetch(`${BASE}/admin/tracker-links?date=2000-13-01`);
+  const badDate = await adminFetch('/admin/tracker-links?date=2000-13-01');
   assert.equal(badDate.status, 400);
+
+  /* batch import + tracker list export (auth-protected) */
+  let importRes = await adminFetch('/admin/trackers/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ trackers: ['http://bulk1.example/announce', { url: 'http://bulk2.example/announce', note: 'bulk' }] })
+  });
+  assert.equal(importRes.status, 200);
+  const imported = await importRes.json();
+  assert.equal(imported.imported, 2);
+
+  const exportRes = await adminFetch('/admin/trackers/export?format=txt');
+  assert.equal(exportRes.status, 200);
+  const exportedText = await exportRes.text();
+  assert.match(exportedText, /http:\/\/bulk1\.example\/announce/);
+
+  const exportJson = await (await adminFetch('/admin/trackers/export')).json();
+  assert.equal(exportJson.ok, true);
+  assert.ok(exportJson.count >= 5);
+
+  // unauthenticated admin calls stay blocked
+  assert.equal((await fetch(`${BASE}/admin/trackers`)).status, 401);
 
   /* stats reflect the usage */
   const stats = await (await fetch(`${BASE}/stats`)).json();
   assert.equal(stats.ok, true);
-  assert.equal(stats.trackers, 3);
+  assert.equal(stats.trackers, 5);
   assert.ok(stats.stats.announces >= 1);
 
-  console.log('[smoke] OK: budget-bounded announce returned partial peers; tracker-links usedToday/date/enabled filters ok');
+  console.log('[smoke] OK: auth + budget-bounded announce + batch import/export + tracker-links filters');
   cleanup(0);
 } catch (e) {
   console.error('[smoke] FAILED:', e);

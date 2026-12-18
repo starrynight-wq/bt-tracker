@@ -11,6 +11,8 @@
 | ⏱️ **预算驱动并发聚合** | 上游查询并发且受 8s 预算约束；平台差异由 adapter 注入（Node 受控并发 / Cloudflare 单轮 ≤40 上游）；死上游不会拖垮整体响应 |
 | 🖥️ **网页管理面板** | `/dashboard` 提供可视化管理：统计卡片、外部 tracker 列表、种子列表、用量提醒 |
 | 📅 **今日 Tracker 使用情况** | 面板自动刷新，只显示当天成功使用过的外部 tracker（含最后使用时间），并提供全部 tracker 的使用状态徽标 |
+| 📥 **批量导入 / 获取 Tracker List** | 面板支持一次粘贴多行 tracker URL 批量导入；可一键复制已启用 tracker 列表或导出 `trackers.json` / `trackers.txt` |
+| 🔐 **Dashboard 密码鉴权** | 配置密码后，`/dashboard` 与全部 `/admin/*` 接口使用 HTTP Basic Auth 保护；`/announce`、`/scrape`、`/stats` 保持公开 |
 | 🔔 **用量提醒 (Alerts)** | 可为 `peers` / `torrents` / `announces` / `scrapes` 设定阈值，超过时通过 Webhook 或日志通知 |
 | 📦 **导入/导出** | 管理后台支持 JSON 格式的种子/peer 状态导出与导入（支持 `?merge=false`） |
 | 💾 **持久化** | Cloudflare KV（Worker）或 JSON 文件（Replit/Node） |
@@ -36,13 +38,15 @@ bt-tracker/
 │   │   └── cloudflare.js   # Cloudflare adapter（单次 ≤40 上游、≤6 连接、跳过 udp）
 │   ├── server.js           # Node.js HTTP 服务器入口（Replit）
 │   ├── worker.js           # Cloudflare Workers 入口（CLI / Git 部署）
+│   ├── auth.js             # Dashboard/Admin HTTP Basic 鉴权（Workers 与 Node 共用）
 │   ├── dashboard-html.js   # 【自动生成】dashboard.html 作为 ESM 字符串
 │   └── worker-bundle.js    # 【自动生成】单文件 Worker 打包（网页控制台粘贴部署）
 ├── scripts/
 │   ├── build.mjs           # 生成 dashboard-html.js 与 worker-bundle.js
+│   ├── cf-deploy.mjs       # 通过 Cloudflare API 部署（可选设置 DASHBOARD_PASSWORD）
 │   ├── test.mjs            # 运行 test/ 下的单元测试
-│   └── e2e-smoke.mjs       # Node 端到端冒烟测试（含黑洞上游的预算/部分结果验证）
-├── test/                   # node:test 单元测试（聚合、adapter、路由、使用统计）
+│   └── e2e-smoke.mjs       # Node 端到端冒烟测试（鉴权 + 黑洞上游 + 批量导入/导出）
+├── test/                   # node:test 单元测试（聚合、adapter、路由、鉴权、Tracker 管理）
 ├── .replit                 # Replit 运行配置
 ├── package.json            # Node 入口 (npm start → src/server.js)
 ├── wrangler.toml           # Cloudflare Workers 部署配置
@@ -125,6 +129,8 @@ Replit 是最快的上手方式，无需安装任何工具，在浏览器里即�
 | `TRACKER_ANNOUNCE_BUDGET_MS` | `8000` | 单次 announce 的上游聚合总预算（毫秒） |
 | `TRACKER_UPSTREAM_CONCURRENCY` | `24` | 同时连接的上游数量上限（Node，1–30） |
 | `TRACKER_UPSTREAM_TIMEOUT_MS` | `3000` | 单个上游请求超时（毫秒，≤5000 且不超过剩余预算） |
+| `DASHBOARD_PASSWORD` | 空 | 设置后保护 `/dashboard` 和所有 `/admin/*`（HTTP Basic Auth）；留空则不启用 |
+| `DASHBOARD_USER` | `admin` | Dashboard Basic Auth 用户名 |
 
 ---
 
@@ -179,6 +185,8 @@ Cloudflare Workers 将你的 Tracker 部署到全球边缘节点，访问速度�
      | `BT_TRACKER_ID` | `bt-tracker` | Tracker 标识 |
      | `BT_ANNOUNCE_BUDGET_MS` | `8000` | 单次 announce 上游聚合总预算（毫秒） |
      | `BT_UPSTREAM_TIMEOUT_MS` | `2500` | 单个上游请求超时（毫秒，≤5000） |
+     | `BT_DASHBOARD_PASSWORD` | （空） | 设置后保护 `/dashboard` 和 `/admin/*`（HTTP Basic Auth） |
+     | `BT_DASHBOARD_USER` | `admin` | Dashboard Basic Auth 用户名 |
    - 不填则使用默认值。
 
 5. **访问 Tracker**
@@ -248,9 +256,11 @@ Cloudflare Workers 将你的 Tracker 部署到全球边缘节点，访问速度�
 
    > 没有安装 Wrangler 时，也可以用仓库自带的 API 部署脚本（无需额外依赖）：
    > ```bash
-   > CF_TOKEN=<api-token> CF_ACCOUNT=<account-id> npm run deploy:cf-api
+   > CF_TOKEN=<api-token> CF_ACCOUNT=<account-id> DASHBOARD_PASSWORD=<面板密码> npm run deploy:cf-api
    > ```
    > 脚本会自动创建缺失的 KV 命名空间、上传 Worker、绑定 KV/环境变量并做一次冒烟检查。
+   > 设置 `DASHBOARD_PASSWORD` 后会同时写入 `BT_DASHBOARD_PASSWORD` 绑定并对 `/dashboard`、`/admin/*` 启用 Basic Auth；
+   > 不设置则保持无鉴权。用户名可用 `DASHBOARD_USER` 指定（默认 `admin`）。
 
 4. **访问**
    - 部署成功后，会显示 `https://bt-tracker.<你的子域>.workers.dev`
@@ -291,7 +301,7 @@ Pages 适合把管理面板作为静态站点托管，同时用 Pages Functions 
      | `BT_TORRENTS` | BT_TORRENTS |
      | `BT_TRACKERS` | BT_TRACKERS |
      | `BT_ALERTS` | BT_ALERTS |
-   - 同页面的 **环境变量** 中可选添加 `BT_INTERVAL=1800`、`BT_MIN_INTERVAL=900`、`BT_TRACKER_ID=bt-tracker`、`BT_ANNOUNCE_BUDGET_MS=8000`、`BT_UPSTREAM_TIMEOUT_MS=2500`。
+   - 同页面的 **环境变量** 中可选添加 `BT_INTERVAL=1800`、`BT_MIN_INTERVAL=900`、`BT_TRACKER_ID=bt-tracker`、`BT_ANNOUNCE_BUDGET_MS=8000`、`BT_UPSTREAM_TIMEOUT_MS=2500`、`BT_DASHBOARD_PASSWORD=<面板密码>`（设置后启用 Basic Auth）。
 
 5. **部署并访问**
    - 推送到 GitHub 触发自动部署。
@@ -416,6 +426,8 @@ d8:completei<数量>e10:incompletei<数量>e8:intervali<秒数>e12:min intervali
 | `POST` | `/admin/trackers` | 添加外部 tracker `{url, enabled?, note?}` |
 | `PATCH` | `/admin/trackers/<url>` | 修改外部 tracker `{enabled?, note?}` |
 | `DELETE` | `/admin/trackers/<url>` | 删除外部 tracker |
+| `POST` | `/admin/trackers/import` | 批量导入外部 tracker `{trackers:[url \| {url,enabled?,note?}], merge?}` |
+| `GET` | `/admin/trackers/export` | 导出 tracker 列表：默认 JSON；`?format=txt` 每行一个 URL（`?all=1` 含禁用） |
 | `GET` | `/admin/alerts` | 列出所有提醒规则 |
 | `POST` | `/admin/alerts` | 添加提醒规则 |
 | `PATCH` | `/admin/alerts/<id>` | 修改提醒规则 |
@@ -458,6 +470,31 @@ d8:completei<数量>e10:incompletei<数量>e8:intervali<秒数>e12:min intervali
 - 非法 `date`（不是 `YYYY-MM-DD` 或日期不存在）返回 HTTP 400 与 `{ "ok": false, "error": "invalid date, expected YYYY-MM-DD" }`。
 - 每次成功的上游 announce 合并都会调用 `touchTracker` 更新该字段。
 
+#### 批量导入 / 获取 Tracker List
+
+**批量导入** `POST /admin/trackers/import`：
+
+```json
+{
+  "trackers": [
+    "http://tracker1.example.com:6969/announce",
+    "http://tracker2.example.com:6969/announce",
+    { "url": "https://tracker3.example.com/announce", "enabled": false, "note": "备用" }
+  ],
+  "merge": true
+}
+```
+
+- 数组元素可以是字符串 URL 或 `{url, enabled?, note?}` 对象；
+- 返回 `{ ok, imported, updated, skipped, invalid: [{url, reason}], total }`；
+- 同一批内重复 URL 会跳过；已存在的 URL 默认更新（`merge:false` 或 `?merge=false` 时跳过）；
+- 只接受 `http://` / `https://`；`udp://` 和非法 URL 会进入 `invalid` 并跳过。
+
+**获取列表** `GET /admin/trackers/export`：
+
+- 默认返回 JSON（`Content-Disposition: attachment; filename="trackers.json"`），包含 `url/enabled/note/addedAt/lastUsedAt`；
+- `?format=txt` 返回每行一个 URL 的纯文本（默认仅启用项；`?all=1` 包含禁用项），适合直接复制给客户端。
+
 #### 提醒规则字段
 
 | 字段 | 类型 | 说明 |
@@ -473,11 +510,25 @@ d8:completei<数量>e10:incompletei<数量>e8:intervali<秒数>e12:min intervali
 
 #### curl 示例
 
+> 如果启用了 Dashboard 密码鉴权（`DASHBOARD_PASSWORD` / `BT_DASHBOARD_PASSWORD`），
+> 所有 `/admin/*` 请求都需要加 `-u admin:你的密码`（或对应的用户名）。
+
 ```bash
 # 添加上游 tracker
 curl -X POST http://你的-tracker/admin/trackers \
   -H 'Content-Type: application/json' \
   -d '{"url":"http://tracker.example.com:6969/announce","enabled":true,"note":"公共上游"}'
+
+# 批量导入 tracker（每项可为 URL 字符串或对象）
+curl -X POST http://你的-tracker/admin/trackers/import \
+  -H 'Content-Type: application/json' \
+  -d '{"trackers":["http://tracker1.example.com:6969/announce",{"url":"http://tracker2.example.com:6969/announce","note":"备用"}]}'
+
+# 获取 tracker 列表（纯文本，每行一个 URL）
+curl -u admin:你的密码 http://你的-tracker/admin/trackers/export?format=txt
+
+# 导出 tracker 列表（JSON）
+curl -u admin:你的密码 http://你的-tracker/admin/trackers/export > trackers.json
 
 # 启用/禁用外部 tracker
 curl -X PATCH http://你的-tracker/admin/trackers/http%3A%2F%2Ftracker.example.com%3A6969%2Fannounce \
@@ -502,12 +553,30 @@ curl -X POST http://你的-tracker/admin/import -H 'Content-Type: application/js
 
 - **统计卡片**：种子数、Peer 数、上报次数、抓取次数、外部 tracker 数、运行时间
 - **外部 tracker 管理**：添加、启用/禁用、删除上游 tracker
+- **批量导入**：点击「📥 批量导入」，每行粘贴一个 URL（支持 `URL | 备注`），一次导入多个 tracker
+- **获取 Tracker List**：点击「📋 获取 Tracker List」，查看/复制已启用 URL 列表，或下载 `trackers.json`
 - **用量提醒**：添加/编辑/删除提醒规则，查看最后触发时间
 - **种子列表**：查看所有已记录种子的 info hash、peer 数、完成数、时间
 - **追踪器链接（今日使用）**：新增「📅 今日使用的外部 Tracker」区块，**只显示今天成功使用过的外部 tracker**，每 30 秒自动刷新并显示最后更新时间
 - **外部 tracker 管理表格**：显示全部已启用 tracker 的 ✅/❌ 今日使用状态、最后使用时间、添加时间
 
 面板会自动轮询刷新数据（统计 15 秒、今日使用的 tracker 与 tracker 列表 30 秒）。
+
+### Dashboard 密码鉴权
+
+设置以下任一环境变量即可启用 HTTP Basic Auth（不设置则保持原有无鉴权模式）：
+
+| 运行时 | 密码变量 | 用户名变量（可选） |
+|--------|----------|--------------------|
+| Cloudflare Workers / Pages | `BT_DASHBOARD_PASSWORD` | `BT_DASHBOARD_USER`（默认 `admin`） |
+| Node / Replit | `DASHBOARD_PASSWORD` | `DASHBOARD_USER`（默认 `admin`） |
+
+启用后：
+
+- `/dashboard`、`/dashboard.html` 以及所有 `/admin/*` 接口返回 `401 Unauthorized` 并带 `WWW-Authenticate: Basic`，浏览器会弹出登录框；
+- `/announce`、`/scrape`、`/stats` 保持公开，BitTorrent 客户端无需密码；
+- 通过 API 部署时可直接传 `DASHBOARD_PASSWORD=...` 给 `npm run deploy:cf-api`，脚本会把密码写成 Worker 绑定并验证未带凭据时返回 401；
+- 密码只应通过环境变量/Worker secret 配置，**不要提交到仓库**。务必使用 HTTPS（workers.dev / pages.dev 默认提供）。
 
 ---
 
@@ -606,7 +675,7 @@ UTC）。因此 Workers/Pages 部署下统计日以 UTC 零点切换；如需按
 1. **上游超时/预算**：单次 announce 的上游聚合总预算默认 8 秒（Node/Workers 一致）；单个上游超时 2.5–3 秒，死上游不会阻塞整体响应。Cloudflare 免费版单次最多查询 40 个上游，未查完的会留到下一次 announce。
 2. **Peer TTL**：默认 30 分钟，长时间未 announce 的 peer 会在选择时被过滤。
 3. **Cloudflare KV 限制**：单个值上限 25 MB，适合中小规模 tracker；大规模使用建议自行扩展存储层。
-4. **安全性**：当前版本的管理接口没有鉴权，建议在生产环境前通过 Cloudflare Access、Replit 权限或反向代理增加访问控制。
+4. **安全性**：建议设置 `DASHBOARD_PASSWORD`（Node）或 `BT_DASHBOARD_PASSWORD`（Workers/Pages）启用 Dashboard/Admin 的 HTTP Basic Auth；也可继续叠加 Cloudflare Access、Replit 权限或反向代理做更强访问控制。
 5. **IPv6**：当前 compact peer 仅支持 IPv4，IPv6 peer 会被过滤。
 6. **UDP Tracker**：当前不支持 `udp://` 上游（Cloudflare 标准运行时无 UDP；Node 侧也未实现 dgram），会被跳过并记录日志。
 7. **使用范围**：本项目不是通用代理，仅用于 BitTorrent Tracker announce 聚合；请遵守平台服务条款。

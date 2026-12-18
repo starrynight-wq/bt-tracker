@@ -15,6 +15,8 @@
  *   BT_TRACKER_ID                        - tracker id string
  *   BT_ANNOUNCE_BUDGET_MS                - upstream aggregation budget (default 8000)
  *   BT_UPSTREAM_TIMEOUT_MS               - per-upstream fetch timeout (default 2500)
+ *   BT_DASHBOARD_PASSWORD                - optional; enables HTTP Basic auth for /dashboard and /admin/*
+ *   BT_DASHBOARD_USER                    - optional basic-auth username (default admin)
  *
  * Upstream aggregation uses the Cloudflare adapter (src/adapters/cloudflare.js),
  * which enforces the free-plan subrequest/connection limits and never touches
@@ -25,6 +27,7 @@
 import { KvStore } from './store.js';
 import { Tracker } from './tracker.js';
 import { createCloudflareAdapter } from './adapters/cloudflare.js';
+import { getDashboardAuth, checkDashboardAuth, dashboardUnauthorized } from './auth.js';
 import { DASHBOARD_HTML } from './dashboard-html.js';
 
 const ENV_DEFAULT_INTERVAL = 1800;
@@ -55,24 +58,27 @@ export default {
 
     const url = new URL(request.url);
     const path = url.pathname;
+    const authConfig = getDashboardAuth(env);
 
     // Dashboard (HTML is generated from public/dashboard.html)
-    if (path === '/' ) {
+    if (path === '/') {
       return Response.redirect(new URL('/dashboard', url).toString(), 302);
     }
-    if (path === '/dashboard' || path === '/dashboard/') {
+    if (path === '/dashboard' || path === '/dashboard/' || path === '/dashboard.html') {
+      if (!checkDashboardAuth(request, authConfig)) return dashboardUnauthorized();
       return new Response(DASHBOARD_HTML, {
-        headers: { 'Content-Type': 'text/html; charset=utf-8' }
+        headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }
       });
     }
 
-    // tracker endpoints
+    // tracker endpoints (public: BitTorrent clients must not need the password)
     if (path === '/announce' || path === '/scrape' || path === '/stats') {
       return tracker.handleRequest(request, { budgetMs });
     }
 
-    // admin endpoints
+    // admin endpoints: protected together with the dashboard
     if (path.startsWith('/admin/')) {
+      if (!checkDashboardAuth(request, authConfig)) return dashboardUnauthorized();
       return adminHandler(request, tracker, url);
     }
 
@@ -108,6 +114,39 @@ async function adminHandler(request, tracker, url) {
       if (method === 'POST') return json(await tracker.addTracker(body && body.url, body && body.enabled !== false, body && body.note));
       return json({ ok: false, error: 'method not allowed' }, 405);
     }
+
+    // batch import upstream trackers: { trackers: [url | {url,enabled,note}] }
+    if (path === '/admin/trackers/import') {
+      if (method !== 'POST') return json({ ok: false, error: 'method not allowed' }, 405);
+      const list = Array.isArray(body) ? body : (body && Array.isArray(body.trackers) ? body.trackers : null);
+      if (!list) return json({ ok: false, error: 'invalid format: trackers must be an array' }, 400);
+      const merge = query.merge !== 'false' && !(body && body.merge === false);
+      return json(await tracker.importTrackers(list, { merge }));
+    }
+
+    // export tracker list: format=json (default) or format=txt (one URL per line)
+    if (path === '/admin/trackers/export') {
+      if (method !== 'GET') return json({ ok: false, error: 'method not allowed' }, 405);
+      if ((query.format || 'json') === 'txt') {
+        const list = await tracker.getTrackerList({ includeDisabled: query.all === '1' || query.all === 'true' });
+        return new Response(list.text, {
+          headers: {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Content-Disposition': 'attachment; filename="trackers.txt"',
+            'Cache-Control': 'no-store'
+          }
+        });
+      }
+      const data = await tracker.exportTrackers();
+      return new Response(JSON.stringify(data), {
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="trackers.json"',
+          'Cache-Control': 'no-store'
+        }
+      });
+    }
+
     const m = path.match(/^\/admin\/trackers\/(.+)$/);
     if (m) {
       const targetUrl = decodeURIComponent(m[1]);

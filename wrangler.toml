@@ -19,6 +19,10 @@ BT_TRACKER_ID = "bt-tracker"
 BT_ANNOUNCE_BUDGET_MS = "8000"
 BT_UPSTREAM_TIMEOUT_MS = "2500"
 
+# Enable dashboard/admin password protection with a secret (not committed):
+#   wrangler secret put BT_DASHBOARD_PASSWORD
+# Optional: wrangler secret put BT_DASHBOARD_USER  (default: admin)
+
 [[kv_namespaces]]
 binding = "BT_TORRENTS"
 id = "72f853bb710140fb9f56cac7d1cc574d"

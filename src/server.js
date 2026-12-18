@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { FileStore } from './file-store.js';
 import { Tracker } from './tracker.js';
 import { createNodeAdapter } from './adapters/node.js';
+import { getDashboardAuth, authenticateHeader, dashboardUnauthorized } from './auth.js';
 
 const PORT = Number(process.env.PORT || 3000);
 const INTERVAL = Number(process.env.TRACKER_INTERVAL || 1800);
@@ -12,6 +13,7 @@ const TRACKER_ID = process.env.TRACKER_ID || 'bt-tracker';
 const ANNOUNCE_BUDGET_MS = Number(process.env.TRACKER_ANNOUNCE_BUDGET_MS || 8000);
 const UPSTREAM_CONCURRENCY = Number(process.env.TRACKER_UPSTREAM_CONCURRENCY || 24);
 const UPSTREAM_TIMEOUT_MS = Number(process.env.TRACKER_UPSTREAM_TIMEOUT_MS || 3000);
+const DASHBOARD_AUTH = getDashboardAuth(process.env);
 
 const store = new FileStore({
   torrentsPath: process.env.TORRENTS_PATH,
@@ -64,20 +66,31 @@ const server = createServer(async (req, res) => {
   const query = {};
   for (const [k, v] of url.searchParams) query[k] = v;
 
-  const send = (status, content, type = 'text/plain; charset=utf-8') => {
-    res.writeHead(status, { 'Content-Type': type, 'Access-Control-Allow-Origin': '*' });
+  const send = (status, content, type = 'text/plain; charset=utf-8', extraHeaders = {}) => {
+    res.writeHead(status, {
+      'Content-Type': type,
+      'Access-Control-Allow-Origin': '*',
+      ...extraHeaders
+    });
     res.end(content);
   };
 
   try {
-    // Dashboard HTML
-    if (path === '/dashboard' || path === '/dashboard/') {
+    // Dashboard HTML (optional password protection)
+    if (path === '/dashboard' || path === '/dashboard/' || path === '/dashboard.html') {
+      if (DASHBOARD_AUTH && !authenticateHeader(req.headers.authorization, DASHBOARD_AUTH)) {
+        send(401, 'Authentication required', 'text/plain; charset=utf-8', {
+          'WWW-Authenticate': 'Basic realm="bt-tracker dashboard", charset="UTF-8"',
+          'Cache-Control': 'no-store'
+        });
+        return;
+      }
       if (!dashboardHtml) return send(500, 'dashboard not loaded');
-      send(200, dashboardHtml, 'text/html; charset=utf-8');
+      send(200, dashboardHtml, 'text/html; charset=utf-8', { 'Cache-Control': 'no-store' });
       return;
     }
 
-    // tracker announce/scrape/stats
+    // tracker announce/scrape/stats (public)
     if (path === '/announce' || path === '/scrape' || path === '/stats') {
       // Build a Request-like object for tracker.handleRequest
       const fakeReq = { url: url.toString() };
@@ -87,6 +100,15 @@ const server = createServer(async (req, res) => {
       // JS string would corrupt it.
       const payload = Buffer.from(await response.arrayBuffer());
       send(response.status, payload, response.headers.get('content-type') || 'text/plain');
+      return;
+    }
+
+    // admin endpoints: protected together with the dashboard
+    if (path.startsWith('/admin/') && DASHBOARD_AUTH && !authenticateHeader(req.headers.authorization, DASHBOARD_AUTH)) {
+      send(401, 'Authentication required', 'text/plain; charset=utf-8', {
+        'WWW-Authenticate': 'Basic realm="bt-tracker dashboard", charset="UTF-8"',
+        'Cache-Control': 'no-store'
+      });
       return;
     }
 
@@ -104,6 +126,50 @@ const server = createServer(async (req, res) => {
       }
       return;
     }
+    // batch import upstream trackers: { trackers: [url | {url,enabled,note}] }
+    if (path === '/admin/trackers/import') {
+      if (method !== 'POST') {
+        send(405, JSON.stringify({ ok: false, error: 'method not allowed' }), 'application/json');
+        return;
+      }
+      let parsed;
+      try { parsed = JSON.parse(body || '{}'); } catch {
+        send(400, JSON.stringify({ ok: false, error: 'invalid json' }), 'application/json');
+        return;
+      }
+      const list = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.trackers) ? parsed.trackers : null);
+      if (!list) {
+        send(400, JSON.stringify({ ok: false, error: 'invalid format: trackers must be an array' }), 'application/json');
+        return;
+      }
+      const merge = query.merge !== 'false' && !(parsed && parsed.merge === false);
+      const r = await tracker.importTrackers(list, { merge });
+      send(200, JSON.stringify(r), 'application/json');
+      return;
+    }
+
+    // export tracker list: format=json (default) or format=txt (one URL per line)
+    if (path === '/admin/trackers/export') {
+      if (method !== 'GET') {
+        send(405, JSON.stringify({ ok: false, error: 'method not allowed' }), 'application/json');
+        return;
+      }
+      if ((query.format || 'json') === 'txt') {
+        const list = await tracker.getTrackerList({ includeDisabled: query.all === '1' || query.all === 'true' });
+        send(200, list.text, 'text/plain; charset=utf-8', {
+          'Content-Disposition': 'attachment; filename="trackers.txt"',
+          'Cache-Control': 'no-store'
+        });
+        return;
+      }
+      const data = await tracker.exportTrackers();
+      send(200, JSON.stringify(data), 'application/json; charset=utf-8', {
+        'Content-Disposition': 'attachment; filename="trackers.json"',
+        'Cache-Control': 'no-store'
+      });
+      return;
+    }
+
     const m = path.match(/^\/admin\/trackers\/(.+)$/);
     if (m) {
       const url2 = decodeURIComponent(m[1]);
@@ -119,6 +185,7 @@ const server = createServer(async (req, res) => {
       }
       return;
     }
+
     // admin alerts API
     if (path === '/admin/alerts') {
       if (method === 'GET') {

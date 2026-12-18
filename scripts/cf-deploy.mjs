@@ -72,19 +72,30 @@ async function main() {
 
   /* 3. upload Worker (single-file bundle) */
   const source = await readFile('src/worker-bundle.js', 'utf8');
+  const password = process.env.DASHBOARD_PASSWORD;
+  const dashboardUser = process.env.DASHBOARD_USER || 'admin';
+  const bindings = [
+    { type: 'kv_namespace', name: 'BT_TORRENTS', namespace_id: kvIds.BT_TORRENTS },
+    { type: 'kv_namespace', name: 'BT_TRACKERS', namespace_id: kvIds.BT_TRACKERS },
+    { type: 'kv_namespace', name: 'BT_ALERTS', namespace_id: kvIds.BT_ALERTS },
+    { type: 'plain_text', name: 'BT_INTERVAL', text: '1800' },
+    { type: 'plain_text', name: 'BT_MIN_INTERVAL', text: '900' },
+    { type: 'plain_text', name: 'BT_TRACKER_ID', text: 'bt-tracker' },
+    { type: 'plain_text', name: 'BT_ANNOUNCE_BUDGET_MS', text: '8000' },
+    { type: 'plain_text', name: 'BT_UPSTREAM_TIMEOUT_MS', text: '2500' }
+  ];
+  if (password) {
+    // secret_text keeps the password out of readable bindings in the dashboard
+    bindings.push({ type: 'secret_text', name: 'BT_DASHBOARD_PASSWORD', text: password });
+    bindings.push({ type: 'plain_text', name: 'BT_DASHBOARD_USER', text: dashboardUser });
+    log('dashboard password protection: enabled');
+  } else {
+    log('dashboard password protection: DISABLED (set DASHBOARD_PASSWORD to enable)');
+  }
   const metadata = {
     main_module: 'worker-bundle.js',
     compatibility_date: '2024-01-01',
-    bindings: [
-      { type: 'kv_namespace', name: 'BT_TORRENTS', namespace_id: kvIds.BT_TORRENTS },
-      { type: 'kv_namespace', name: 'BT_TRACKERS', namespace_id: kvIds.BT_TRACKERS },
-      { type: 'kv_namespace', name: 'BT_ALERTS', namespace_id: kvIds.BT_ALERTS },
-      { type: 'plain_text', name: 'BT_INTERVAL', text: '1800' },
-      { type: 'plain_text', name: 'BT_MIN_INTERVAL', text: '900' },
-      { type: 'plain_text', name: 'BT_TRACKER_ID', text: 'bt-tracker' },
-      { type: 'plain_text', name: 'BT_ANNOUNCE_BUDGET_MS', text: '8000' },
-      { type: 'plain_text', name: 'BT_UPSTREAM_TIMEOUT_MS', text: '2500' }
-    ]
+    bindings
   };
   const form = new FormData();
   form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
@@ -105,6 +116,14 @@ async function main() {
   log('worker URL:', workerUrl);
 
   /* 5. deployment smoke tests */
+  const authHeaders = password
+    ? { Authorization: 'Basic ' + Buffer.from(`${dashboardUser}:${password}`).toString('base64') }
+    : {};
+  if (password) {
+    const unauth = await fetch(workerUrl + '/dashboard');
+    if (unauth.status !== 401) throw new Error('dashboard should require auth (expected 401) when DASHBOARD_PASSWORD is set');
+    log('dashboard auth check: 401 without credentials (expected)');
+  }
   const checks = [];
   async function check(name, path, opts) {
     const res = await fetch(workerUrl + path, opts);
@@ -113,8 +132,9 @@ async function main() {
     return { res, body };
   }
   const stats = await check('GET /stats', '/stats');
-  const dash = await check('GET /dashboard', '/dashboard');
-  const links = await check('GET /admin/tracker-links', '/admin/tracker-links');
+  const dash = await check('GET /dashboard', '/dashboard', { headers: authHeaders });
+  const links = await check('GET /admin/tracker-links', '/admin/tracker-links', { headers: authHeaders });
+  const trackerExport = await check('GET /admin/trackers/export', '/admin/trackers/export?format=txt', { headers: authHeaders });
   const announce = await check('GET /announce', '/announce?info_hash=0123456789abcdef0123456789abcdef01234567&peer_id=abcdefghijklmnopqrst&port=6881&left=0&compact=1');
 
   let statsJson = null, linksJson = null;
@@ -123,6 +143,7 @@ async function main() {
   if (!stats.res.ok || !statsJson || statsJson.ok !== true) throw new Error('deployed /stats check failed');
   if (!dash.res.ok || !dash.body.includes('今日使用的外部 Tracker')) throw new Error('deployed /dashboard check failed');
   if (!links.res.ok || !linksJson || linksJson.ok !== true) throw new Error('deployed /admin/tracker-links check failed');
+  if (!trackerExport.res.ok) throw new Error('deployed /admin/trackers/export check failed');
   if (!announce.res.ok || announce.body.includes('failure reason')) throw new Error('deployed /announce check failed');
 
   log('smoke checks:', JSON.stringify(checks.map((c) => ({ name: c.name, status: c.status }))));

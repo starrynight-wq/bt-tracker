@@ -158,4 +158,78 @@ for (const [name, impl] of [['worker.js', worker], ['worker-bundle.js', bundle]]
     // the hung upstream is pending -> bootstrap interval is advertised
     assert.ok(body.interval >= 120 && body.interval <= 1800);
   });
+
+  test(`${name}: dashboard/admin require Basic auth when BT_DASHBOARD_PASSWORD is set`, async () => {
+    const env = makeEnv();
+    env.BT_DASHBOARD_PASSWORD = 'test-pass';
+    const auth = { Authorization: 'Basic ' + Buffer.from('admin:test-pass').toString('base64') };
+
+    // dashboard: 401 without credentials, 200 with credentials
+    let res = await impl.fetch(request('https://tracker.test/dashboard'), env);
+    assert.equal(res.status, 401);
+    assert.match(res.headers.get('www-authenticate') || '', /^Basic realm=/);
+    res = await impl.fetch(request('https://tracker.test/dashboard', { headers: auth }), env);
+    assert.equal(res.status, 200);
+    // static dashboard.html path is also protected
+    res = await impl.fetch(request('https://tracker.test/dashboard.html'), env);
+    assert.equal(res.status, 401);
+    res = await impl.fetch(request('https://tracker.test/dashboard.html', { headers: auth }), env);
+    assert.equal(res.status, 200);
+
+    // admin API: 401 without credentials, 200 with credentials
+    res = await impl.fetch(request('https://tracker.test/admin/trackers'), env);
+    assert.equal(res.status, 401);
+    res = await impl.fetch(request('https://tracker.test/admin/trackers', { headers: auth }), env);
+    assert.equal(res.status, 200);
+
+    // tracker endpoints stay public
+    res = await impl.fetch(request(
+      'https://tracker.test/announce?info_hash=0123456789abcdef0123456789abcdef01234567&peer_id=abcdefghijklmnopqrst&port=6881&left=0&compact=1'
+    ), env);
+    assert.equal(res.status, 200);
+  });
+
+  test(`${name}: batch import and tracker list export routes`, async () => {
+    const env = makeEnv();
+
+    // POST /admin/trackers/import with strings and objects
+    let res = await impl.fetch(request('https://tracker.test/admin/trackers/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        trackers: [
+          'http://a.example/announce',
+          { url: 'http://b.example/announce', enabled: false, note: 'backup' },
+          'udp://c.example:1337/announce'
+        ]
+      })
+    }), env);
+    assert.equal(res.status, 200);
+    const imported = await res.json();
+    assert.equal(imported.ok, true);
+    assert.equal(imported.imported, 2);
+    assert.equal(imported.skipped, 1);
+    assert.equal(imported.invalid.length, 1);
+
+    // GET /admin/trackers/export (JSON)
+    res = await impl.fetch(request('https://tracker.test/admin/trackers/export'), env);
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('content-disposition') || '', /trackers\.json/);
+    const exported = await res.json();
+    assert.equal(exported.ok, true);
+    assert.equal(exported.count, 2);
+    assert.equal(exported.trackers.some((t) => t.url === 'http://b.example/announce' && t.enabled === false), true);
+
+    // GET /admin/trackers/export?format=txt (enabled only by default)
+    res = await impl.fetch(request('https://tracker.test/admin/trackers/export?format=txt'), env);
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('content-disposition') || '', /trackers\.txt/);
+    const text = await res.text();
+    assert.equal(text, 'http://a.example/announce\n');
+
+    // GET /admin/trackers/export?format=txt&all=1 includes disabled
+    res = await impl.fetch(request('https://tracker.test/admin/trackers/export?format=txt&all=1'), env);
+    const allText = await res.text();
+    assert.equal(allText.split('\n').filter(Boolean).length, 2);
+  });
 }

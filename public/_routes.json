@@ -7,7 +7,8 @@
     "/stats",
     "/admin/*",
     "/dashboard",
-    "/dashboard/"
+    "/dashboard/",
+    "/dashboard.html"
   ],
   "exclude": []
 }

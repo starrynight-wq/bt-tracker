@@ -72,6 +72,26 @@ function isCompact(val) {
   return val === 1 || val === '1' || val === true;
 }
 
+/*
+ * Validate an upstream tracker URL for import.
+ * Returns null when valid, otherwise a human readable reason.
+ * udp:// trackers are rejected because neither adapter can fetch them.
+ */
+function validateTrackerUrl(url) {
+  if (typeof url !== 'string' || url.trim() === '') return 'missing url';
+  let parsed;
+  try {
+    parsed = new URL(url.trim());
+  } catch {
+    return 'invalid url';
+  }
+  if (parsed.protocol === 'udp:') return 'unsupported udp:// tracker (UDP is not available)';
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return `unsupported scheme: ${parsed.protocol}`;
+  }
+  return null;
+}
+
 function parseQuery(urlStr) {
   const u = new URL(urlStr);
   const q = {};
@@ -375,8 +395,103 @@ export class Tracker {
     return { ok: true, trackers: [...tr.values()] };
   }
   async addTracker(url, enabled = true, note) {
-    await this._store.putTracker(url, { url, enabled, addedAt: Date.now(), note });
+    const reason = validateTrackerUrl(url);
+    if (reason) return { ok: false, error: reason };
+    await this._store.putTracker(url.trim(), { url: url.trim(), enabled, addedAt: Date.now(), note });
     return { ok: true };
+  }
+
+  /*
+   * Batch import upstream trackers.
+   *
+   * input: array of strings or { url, enabled?, note? } objects.
+   * merge: when false, existing URLs are skipped instead of updated.
+   *
+   * Returns { ok, imported, updated, skipped, invalid: [{url, reason}], total }.
+   * - duplicate URLs inside the same batch are skipped
+   * - udp:// URLs are rejected (adapters cannot fetch UDP)
+   */
+  async importTrackers(input, { merge = true } = {}) {
+    if (!Array.isArray(input)) {
+      return { ok: false, error: 'invalid format: trackers must be an array' };
+    }
+    const existing = await this._store.getTrackers();
+    const seen = new Set();
+    let imported = 0;
+    let updated = 0;
+    let skipped = 0;
+    const invalid = [];
+
+    for (const raw of input) {
+      const item = typeof raw === 'string' ? { url: raw } : (raw || {});
+      const url = typeof item.url === 'string' ? item.url.trim() : '';
+      const reason = validateTrackerUrl(url);
+      if (reason) {
+        invalid.push({ url, reason });
+        skipped++;
+        continue;
+      }
+      if (seen.has(url)) {
+        skipped++;
+        continue;
+      }
+      seen.add(url);
+
+      const current = existing.get(url);
+      if (current) {
+        if (!merge) {
+          skipped++;
+          continue;
+        }
+        const next = { ...current, url };
+        if (item.enabled !== undefined) next.enabled = !!item.enabled;
+        if (item.note !== undefined) next.note = String(item.note);
+        await this._store.putTracker(url, next);
+        updated++;
+      } else {
+        await this._store.putTracker(url, {
+          url,
+          enabled: item.enabled !== false,
+          addedAt: Date.now(),
+          note: item.note !== undefined ? String(item.note) : ''
+        });
+        imported++;
+      }
+    }
+    return { ok: true, imported, updated, skipped, invalid, total: input.length };
+  }
+
+  /* Export all upstream trackers (JSON-friendly shape). */
+  async exportTrackers() {
+    const tr = await this._store.getTrackers();
+    const trackers = [...tr.values()]
+      .map((t) => ({
+        url: t.url || '',
+        enabled: !!t.enabled,
+        note: t.note || '',
+        addedAt: t.addedAt || 0,
+        lastUsedAt: t.lastUsedAt || 0
+      }))
+      .sort((a, b) => (a.addedAt || 0) - (b.addedAt || 0));
+    return { ok: true, version: 1, exportedAt: Date.now(), count: trackers.length, trackers };
+  }
+
+  /*
+   * Plain tracker list (one URL per line), handy for clients / copy-paste.
+   * includeDisabled defaults to false so only usable upstreams are listed.
+   */
+  async getTrackerList({ includeDisabled = false } = {}) {
+    const exported = await this.exportTrackers();
+    const urls = exported.trackers
+      .filter((t) => t.enabled || includeDisabled)
+      .map((t) => t.url)
+      .filter(Boolean);
+    return {
+      ok: true,
+      count: urls.length,
+      urls,
+      text: urls.length ? urls.join('\n') + '\n' : ''
+    };
   }
   async removeTracker(url) {
     await this._store.deleteTracker(url);
