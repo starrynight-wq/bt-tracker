@@ -234,8 +234,23 @@ class Store {
   async getTorrents() { throw new Error('not implemented'); }
   async putTorrent(infoHash, torrent) { throw new Error('not implemented'); }
   async deleteTorrent(infoHash) { throw new Error('not implemented'); }
-  async getTrackers() { throw new Error('not implemented'); }
+  async getTrackers(options = {}) { throw new Error('not implemented'); }
   async putTracker(url, config) { throw new Error('not implemented'); }
+  /*
+   * Batch put (Map<url, config> or array of configs). Backends that charge
+   * per-key writes (Cloudflare KV) override this to persist the whole tracker
+   * set with a single write.
+   */
+  async putTrackers(items) {
+    if (!items) return;
+    const entries = items instanceof Map
+      ? items.entries()
+      : (Array.isArray(items) ? items.map((cfg) => [cfg && cfg.url, cfg]) : Object.entries(items));
+    for (const [url, cfg] of entries) {
+      if (!url || !cfg) continue;
+      await this.putTracker(url, cfg);
+    }
+  }
   async deleteTracker(url) { throw new Error('not implemented'); }
   async touchTracker(url) { return undefined; }
   /* Mark several trackers as just used (dashboard usage stats). */
@@ -305,6 +320,16 @@ class KvStore extends Store {
     this._trackersNS = trackersNamespace;
     this._alertsNS = alertsNamespace;
     this._prefix = prefix;
+    /*
+     * Upstream trackers are stored as ONE JSON document instead of one KV key
+     * per tracker. This keeps Cloudflare free-plan usage tiny:
+     *   - importing 1000 trackers = 1 read + 1 write (not 1000 writes)
+     *   - marking N used trackers per announce = 1 read + 1 write
+     *   - getTrackers() = 1 read (previously list + one get per tracker)
+     * Legacy deployments that stored one key per tracker are migrated lazily
+     * on the first read (see _readTrackers); old keys are left in place.
+     */
+    this._trackersKey = prefix + '__trackers__';
   }
 
   _k(key) { return this._prefix + key; }
@@ -330,33 +355,121 @@ class KvStore extends Store {
   async deleteTorrent(infoHash) {
     await this._torrentsNS.delete(this._k(infoHash));
   }
-  async getTrackers() {
+
+  /* ----------------------- trackers (single document) ----------------------- */
+
+  _serializeTrackers(map) {
+    const obj = {};
+    for (const [url, cfg] of map) obj[url] = cfg;
+    return JSON.stringify(obj);
+  }
+
+  _parseTrackers(raw) {
     const map = new Map();
-    if (!this._trackersNS) return map;
-    const list = await this._trackersNS.list({ prefix: this._prefix });
-    for (const key of list.keys) {
-      const raw = await this._trackersNS.get(key.name);
-      if (!raw) continue;
-      try { map.set(key.name.slice(this._prefix.length), JSON.parse(raw)); } catch {}
+    try {
+      const obj = JSON.parse(raw);
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+        for (const [url, cfg] of Object.entries(obj)) map.set(url, cfg);
+      }
+    } catch (e) { console.error('[tracker] bad KV tracker document', e); }
+    return map;
+  }
+
+  async _readTrackers({ writeEmptyMarker = false } = {}) {
+    const empty = { map: new Map(), migrated: false };
+    if (!this._trackersNS) return empty;
+    const raw = await this._trackersNS.get(this._trackersKey);
+    if (raw !== null && raw !== undefined) {
+      return { map: this._parseTrackers(raw), migrated: false };
     }
+
+    // Lazy migration from the legacy one-key-per-tracker layout.
+    const list = await this._trackersNS.list({ prefix: this._prefix });
+    const map = new Map();
+    for (const key of list.keys) {
+      if (key.name === this._trackersKey || key.name.startsWith(this._prefix + '__')) continue;
+      const value = await this._trackersNS.get(key.name);
+      if (value === null || value === undefined) continue;
+      const url = key.name.slice(this._prefix.length);
+      try {
+        const cfg = JSON.parse(value);
+        map.set(url, { ...cfg, url: cfg.url || url });
+      } catch { /* skip malformed legacy entry */ }
+    }
+    if (map.size > 0) {
+      // one write to compact the legacy keys; old keys are ignored afterwards
+      await this._trackersNS.put(this._trackersKey, this._serializeTrackers(map));
+      return { map, migrated: true };
+    }
+
+    /*
+     * No config document and no legacy keys: persist an empty document once so
+     * subsequent reads (e.g. every announce on a tracker with zero upstreams)
+     * are a single get instead of a get + list probe. Write paths skip this
+     * marker because they overwrite the document anyway.
+     */
+    if (writeEmptyMarker) {
+      try { await this._trackersNS.put(this._trackersKey, '{}'); } catch { /* best effort */ }
+    }
+    return { map, migrated: false };
+  }
+
+  async _writeTrackers(map) {
+    if (!this._trackersNS) return;
+    await this._trackersNS.put(this._trackersKey, this._serializeTrackers(map));
+  }
+
+  async getTrackers(options = {}) {
+    const { map } = await this._readTrackers({ writeEmptyMarker: options.writeEmptyMarker !== false });
     return map;
   }
   async putTracker(url, config) {
-    await this._trackersNS.put(this._k(url), JSON.stringify(config));
+    if (!this._trackersNS) return;
+    const { map } = await this._readTrackers();
+    map.set(url, { ...config, url });
+    await this._writeTrackers(map);
+  }
+  async putTrackers(items) {
+    if (!this._trackersNS || !items) return;
+    const entries = items instanceof Map
+      ? [...items.entries()]
+      : (Array.isArray(items) ? items.map((cfg) => [cfg && cfg.url, cfg]) : Object.entries(items));
+    if (entries.length === 0) return;
+    const { map } = await this._readTrackers();
+    for (const [url, cfg] of entries) {
+      if (!url || !cfg) continue;
+      map.set(url, { ...cfg, url });
+    }
+    await this._writeTrackers(map);
   }
   async deleteTracker(url) {
-    await this._trackersNS.delete(this._k(url));
+    if (!this._trackersNS) return;
+    const { map } = await this._readTrackers();
+    if (!map.delete(url)) return;
+    await this._writeTrackers(map);
   }
   async touchTracker(url) {
     if (!this._trackersNS) return;
-    const raw = await this._trackersNS.get(this._k(url));
-    if (!raw) return;
-    try {
-      const cfg = JSON.parse(raw);
-      cfg.lastUsedAt = Date.now();
-      await this._trackersNS.put(this._k(url), JSON.stringify(cfg));
-    } catch {}
+    const { map } = await this._readTrackers();
+    const cfg = map.get(url);
+    if (!cfg) return;
+    map.set(url, { ...cfg, lastUsedAt: Date.now() });
+    await this._writeTrackers(map);
   }
+  async touchTrackers(urls) {
+    if (!this._trackersNS || !Array.isArray(urls) || urls.length === 0) return;
+    const { map } = await this._readTrackers();
+    const now = Date.now();
+    let touched = false;
+    for (const url of new Set(urls)) {
+      const cfg = map.get(url);
+      if (!cfg) continue;
+      map.set(url, { ...cfg, lastUsedAt: now });
+      touched = true;
+    }
+    if (touched) await this._writeTrackers(map);
+  }
+
   async getAlerts() {
     const map = new Map();
     if (!this._alertsNS) return map;
@@ -1203,12 +1316,14 @@ class Tracker {
     if (!Array.isArray(input)) {
       return { ok: false, error: 'invalid format: trackers must be an array' };
     }
-    const existing = await this._store.getTrackers();
+    const existing = await this._store.getTrackers({ writeEmptyMarker: false });
     const seen = new Set();
+    const updates = new Map(); // collected and written in ONE batch (KV: 1 write)
     let imported = 0;
     let updated = 0;
     let skipped = 0;
     const invalid = [];
+    const now = Date.now();
 
     for (const raw of input) {
       const item = typeof raw === 'string' ? { url: raw } : (raw || {});
@@ -1234,17 +1349,21 @@ class Tracker {
         const next = { ...current, url };
         if (item.enabled !== undefined) next.enabled = !!item.enabled;
         if (item.note !== undefined) next.note = String(item.note);
-        await this._store.putTracker(url, next);
+        updates.set(url, next);
         updated++;
       } else {
-        await this._store.putTracker(url, {
+        updates.set(url, {
           url,
           enabled: item.enabled !== false,
-          addedAt: Date.now(),
+          addedAt: now,
           note: item.note !== undefined ? String(item.note) : ''
         });
         imported++;
       }
+    }
+
+    if (updates.size > 0) {
+      await this._store.putTrackers(updates);
     }
     return { ok: true, imported, updated, skipped, invalid, total: input.length };
   }

@@ -1,6 +1,6 @@
 {
   "name": "bt-tracker",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Deployable BitTorrent tracker for Cloudflare Workers / Pages and Replit. HTTP/HTTPS announce/scrape plus external-tracker merging, admin import/export and dashboard.",
   "main": "src/server.js",
   "type": "module",

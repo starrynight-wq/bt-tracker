@@ -500,7 +500,7 @@ Tracker List 是纯文本文件，每行一个 tracker announce URL，例如
 - 解析出的 URL 走与手动导入相同的校验：只接受 `http://` / `https://`，`udp://` / `wss://` 等会进入 `invalid`（原因会写明）；
 - 返回字段在手动导入基础上增加：`fetched`（列表解析出的 URL 数）、`sources`（每个来源的 `{url, ok, bytes?, parsed, added?, error?}`）、`truncated`；
 - 某个来源失败不影响其他来源；全部失败时返回 HTTP 400 与 `{ ok:false, error, sources }`；
-- 单次最多导入 1000 个 URL；已存在 URL 默认更新，`merge:false` (`?merge=false`) 时跳过；
+- 单次最多导入 1000 个 URL；已存在 URL 默认更新，`merge:false` (`?merge=false`) 时跳过；Cloudflare KV 部署下整批导入只产生 **1 次写入**；
 - 该接口属于 `/admin/*`，建议开启 Dashboard 密码鉴权；服务端只抓取 http(s) 来源，并限制每来源 8s / 1 MiB。
 
 **手动粘贴批量导入**：同样的 `POST /admin/trackers/import`，请求体改为数组：
@@ -702,13 +702,36 @@ UTC）。因此 Workers/Pages 部署下统计日以 UTC 零点切换；如需按
 - **Replit/Node**：`FileStore` 将数据写入 `data/` 目录下的 JSON 文件，内存缓存 + 定期刷盘（1 秒延迟 + 30 秒周期）。
 - **Cloudflare Workers**：`KvStore` 将数据写入三个 KV 命名空间（`BT_TORRENTS`、`BT_TRACKERS`、`BT_ALERTS`），键前缀为 `bt:`。
 
+#### Cloudflare KV 配额优化（写入/读取）
+
+Cloudflare 免费版 KV 的日额度约为 **1000 次写入、10 万次读取**。如果按「一个上游 tracker 一个 KV key」存储：
+
+- 一次导入 1000 个 tracker = **1000 次写入**，直接耗尽当天写入额度；
+- 每次 announce 读取 tracker 列表 = 1 次 list + N 次 get（N 为 tracker 数）；
+- 每次 announce 成功使用 40 个上游 = **40 次写入**（逐个更新 `lastUsedAt`）。
+
+因此 `KvStore` 现在把全部上游 tracker 存成**单个 JSON 文档**（key `bt:__trackers__`）：
+
+| 操作 | 优化前 | 优化后 |
+|------|--------|--------|
+| 批量导入 1000 个 tracker | 1000 次写 | **1 次读 + 1 次写** |
+| announce 读取 tracker 列表 | 1 list + N get | **1 次读** |
+| 标记本轮使用到的上游（1～40 个） | N 次写 | **1 次读 + 1 次写** |
+| 单个 tracker 增/删/改 | 1 次写 | 1 次读 + 1 次写 |
+
+- 旧的「一条 tracker 一个 key」布局会在第一次读取时自动迁移为单文档（旧 key 保留但不再读取，不产生删除操作）；
+- 空命名空间第一次读取列表时会写入一次空文档标记（仅一次），之后读取只消耗 1 次 get，避免每次 announce 都做 list 探测；
+- 单个文档包含全部 tracker 配置与 `lastUsedAt`，1000 条约 100–200 KB，远低于 KV 单值 25 MB 上限；
+- 配置与使用时间在同一文档内更新，极端并发写入时以最后一次写入为准（仅影响“最后使用时间/今日使用”的展示，不影响 tracker 是否启用）；
+- `MemoryStore`（测试）与 `FileStore`（Node/Replit）行为不变。
+
 ---
 
 ## ⚠️ 注意事项
 
 1. **上游超时/预算**：单次 announce 的上游聚合总预算默认 8 秒（Node/Workers 一致）；单个上游超时 2.5–3 秒，死上游不会阻塞整体响应。Cloudflare 免费版单次最多查询 40 个上游，未查完的会留到下一次 announce。
 2. **Peer TTL**：默认 30 分钟，长时间未 announce 的 peer 会在选择时被过滤。
-3. **Cloudflare KV 限制**：单个值上限 25 MB，适合中小规模 tracker；大规模使用建议自行扩展存储层。
+3. **Cloudflare KV 限制**：单个值上限 25 MB，适合中小规模 tracker；上游 tracker 列表与使用时间已合并为单文档存储，免费版下一次批量导入只占 1 次写入（详见「Cloudflare KV 配额优化」）。大规模使用建议自行扩展存储层。
 4. **安全性**：建议设置 `DASHBOARD_PASSWORD`（Node）或 `BT_DASHBOARD_PASSWORD`（Workers/Pages）启用 Dashboard/Admin 的 HTTP Basic Auth；也可继续叠加 Cloudflare Access、Replit 权限或反向代理做更强访问控制。
 5. **IPv6**：当前 compact peer 仅支持 IPv4，IPv6 peer 会被过滤。
 6. **UDP Tracker**：当前不支持 `udp://` 上游（Cloudflare 标准运行时无 UDP；Node 侧也未实现 dgram），会被跳过并记录日志。

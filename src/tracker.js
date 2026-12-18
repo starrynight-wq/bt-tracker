@@ -421,12 +421,14 @@ export class Tracker {
     if (!Array.isArray(input)) {
       return { ok: false, error: 'invalid format: trackers must be an array' };
     }
-    const existing = await this._store.getTrackers();
+    const existing = await this._store.getTrackers({ writeEmptyMarker: false });
     const seen = new Set();
+    const updates = new Map(); // collected and written in ONE batch (KV: 1 write)
     let imported = 0;
     let updated = 0;
     let skipped = 0;
     const invalid = [];
+    const now = Date.now();
 
     for (const raw of input) {
       const item = typeof raw === 'string' ? { url: raw } : (raw || {});
@@ -452,17 +454,21 @@ export class Tracker {
         const next = { ...current, url };
         if (item.enabled !== undefined) next.enabled = !!item.enabled;
         if (item.note !== undefined) next.note = String(item.note);
-        await this._store.putTracker(url, next);
+        updates.set(url, next);
         updated++;
       } else {
-        await this._store.putTracker(url, {
+        updates.set(url, {
           url,
           enabled: item.enabled !== false,
-          addedAt: Date.now(),
+          addedAt: now,
           note: item.note !== undefined ? String(item.note) : ''
         });
         imported++;
       }
+    }
+
+    if (updates.size > 0) {
+      await this._store.putTrackers(updates);
     }
     return { ok: true, imported, updated, skipped, invalid, total: input.length };
   }
