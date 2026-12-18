@@ -1,0 +1,229 @@
+/*
+ * Cloudflare Pages deployment helper (Direct Upload API, no wrangler required).
+ *
+ * Usage:
+ *   CF_TOKEN=... CF_ACCOUNT=... DASHBOARD_PASSWORD=... node scripts/cf-pages-deploy.mjs
+ *
+ * It will:
+ *   1. verify the token
+ *   2. create the Pages project if missing (production branch: main)
+ *   3. upload public/ assets (hash-addressed) including dashboard.html
+ *   4. upload src/worker-bundle.js as an advanced-mode _worker.js bundle
+ *   5. attach _routes.json and project env vars (KV/plain/secret)
+ *   6. print the production URL and latest deployment id
+ *
+ * This project only aggregates BitTorrent tracker announces; it is not a
+ * general-purpose proxy.
+ */
+
+import { readFile, writeFile, mkdir, cp, readdir, stat } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const TOKEN = process.env.CF_TOKEN;
+const ACCOUNT = process.env.CF_ACCOUNT;
+const PROJECT = process.env.CF_PAGES_PROJECT || 'bt-tracker-pages';
+const BRANCH = process.env.CF_PAGES_BRANCH || 'main';
+const PASSWORD = process.env.DASHBOARD_PASSWORD;
+const USER = process.env.DASHBOARD_USER || 'admin';
+const BASE = 'https://api.cloudflare.com/client/v4';
+const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+
+if (!TOKEN || !ACCOUNT) {
+  console.error('CF_TOKEN and CF_ACCOUNT are required');
+  process.exit(2);
+}
+
+function log(...args) { console.log('[cf-pages]', ...args); }
+
+async function api(method, endpoint, body, { token = TOKEN, allow404 = false } = {}) {
+  const headers = { Authorization: `Bearer ${token}` };
+  let payload;
+  if (body !== undefined && !(body instanceof FormData)) {
+    headers['Content-Type'] = 'application/json';
+    payload = JSON.stringify(body);
+  } else {
+    payload = body;
+  }
+  const res = await fetch(BASE + endpoint, { method, headers, body: payload });
+  const text = await res.text();
+  let data = null;
+  try { data = JSON.parse(text); } catch {}
+  if (allow404 && res.status === 404) return null;
+  if (!res.ok || !data || data.success === false) {
+    const detail = data && data.errors && data.errors.length ? JSON.stringify(data.errors) : text.slice(0, 500);
+    throw new Error(`${method} ${endpoint} -> HTTP ${res.status}: ${detail}`);
+  }
+  return data.result;
+}
+
+const IGNORE = new Set(['_worker.js', '_routes.json', '_headers', '_redirects']);
+
+async function walk(dir, start = dir, out = new Map()) {
+  for (const entry of await readdir(dir)) {
+    if (entry === 'functions' || entry === 'node_modules' || entry === '.git') continue;
+    const full = path.join(dir, entry);
+    const rel = path.relative(start, full).split(path.sep).join('/');
+    if (IGNORE.has(rel)) continue;
+    const info = await stat(full);
+    if (info.isDirectory()) await walk(full, start, out);
+    else out.set(rel, full);
+  }
+  return out;
+}
+
+/* Assets are content-addressed; any stable 32-hex key is accepted by the API.
+ * wrangler uses blake3(base64(content)+ext); SHA-256 truncated is deterministic
+ * and keeps this helper dependency-free. */
+function hashFile(buffer, fileName) {
+  return createHash('sha256').update(Buffer.concat([buffer, Buffer.from(path.extname(fileName))])).digest('hex').slice(0, 32);
+}
+
+function contentTypeFor(fileName) {
+  const ext = path.extname(fileName).toLowerCase();
+  if (ext === '.html') return 'text/html; charset=utf-8';
+  if (ext === '.json') return 'application/json; charset=utf-8';
+  if (ext === '.css') return 'text/css; charset=utf-8';
+  if (ext === '.js' || ext === '.mjs') return 'text/javascript; charset=utf-8';
+  if (ext === '.svg') return 'image/svg+xml';
+  if (ext === '.png') return 'image/png';
+  return 'application/octet-stream';
+}
+
+async function main() {
+  const verify = await api('GET', '/user/tokens/verify');
+  log('token status:', verify.status, 'expires:', verify.expires_on);
+
+  /* 1. ensure Pages project */
+  let project = await api('GET', `/accounts/${ACCOUNT}/pages/projects/${PROJECT}`, undefined, { allow404: true });
+  if (!project) {
+    project = await api('POST', `/accounts/${ACCOUNT}/pages/projects`, {
+      name: PROJECT,
+      production_branch: BRANCH,
+      deployment_configs: {
+        production: { compatibility_date: '2024-01-01' },
+        preview: { compatibility_date: '2024-01-01' }
+      }
+    });
+    log('project created:', PROJECT, '->', project.subdomain);
+  } else {
+    log('project exists:', PROJECT, '->', project.subdomain);
+  }
+
+  /* 2. project env vars / secret (KV bindings are attached in the worker bundle metadata) */
+  const envVars = {
+    BT_INTERVAL: { value: '1800', type: 'plain_text' },
+    BT_MIN_INTERVAL: { value: '900', type: 'plain_text' },
+    BT_TRACKER_ID: { value: 'bt-tracker', type: 'plain_text' },
+    BT_ANNOUNCE_BUDGET_MS: { value: '8000', type: 'plain_text' },
+    BT_UPSTREAM_TIMEOUT_MS: { value: '2500', type: 'plain_text' },
+    BT_DASHBOARD_USER: { value: USER, type: 'plain_text' }
+  };
+  if (PASSWORD) envVars.BT_DASHBOARD_PASSWORD = { value: PASSWORD, type: 'secret_text' };
+  project = await api('PATCH', `/accounts/${ACCOUNT}/pages/projects/${PROJECT}`, {
+    deployment_configs: {
+      production: {
+        env_vars: envVars,
+        ...(project.deployment_configs && project.deployment_configs.production && project.deployment_configs.production.wrangler_config_hash
+          ? { wrangler_config_hash: project.deployment_configs.production.wrangler_config_hash }
+          : {})
+      }
+    }
+  });
+  log('project env vars set', PASSWORD ? '(dashboard password: enabled)' : '(dashboard password: NOT set)');
+
+  /* 3. prepare deployment directory: public assets + advanced-mode _worker.js */
+  const deployDir = path.join(tmpdir(), `bt-pages-${Date.now()}`);
+  await mkdir(deployDir, { recursive: true });
+  await cp(path.join(ROOT, 'public'), deployDir, { recursive: true });
+  const workerBundle = await readFile(path.join(ROOT, 'src/worker-bundle.js'), 'utf8');
+  await writeFile(path.join(deployDir, '_worker.js'), workerBundle, 'utf8');
+  const routes = await readFile(path.join(ROOT, 'public/_routes.json'), 'utf8');
+
+  /* 4. upload assets (hash-addressed) */
+  const files = await walk(deployDir);
+  const fileMap = [];
+  for (const [rel, full] of files) {
+    const buffer = await readFile(full);
+    fileMap.push({ rel, buffer, hash: hashFile(buffer, rel), size: buffer.length, contentType: contentTypeFor(rel) });
+  }
+  log('assets to upload:', fileMap.map((f) => f.rel).join(', '));
+
+  const jwt = (await api('GET', `/accounts/${ACCOUNT}/pages/projects/${PROJECT}/upload-token`)).jwt;
+  const assetJson = async (endpoint, body) => {
+    const res = await fetch(BASE + endpoint, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${jwt}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    const text = await res.text();
+    if (!res.ok) throw new Error(`${endpoint} -> HTTP ${res.status}: ${text.slice(0, 400)}`);
+    try { return JSON.parse(text).result; } catch { return null; }
+  };
+
+  const missing = await assetJson('/pages/assets/check-missing', { hashes: fileMap.map((f) => f.hash) });
+  const missingSet = new Set(missing || []);
+  const toUpload = fileMap.filter((f) => missingSet.has(f.hash));
+  if (toUpload.length > 0) {
+    await assetJson('/pages/assets/upload', toUpload.map((f) => ({
+      key: f.hash,
+      value: f.buffer.toString('base64'),
+      metadata: { contentType: f.contentType },
+      base64: true
+    })));
+  }
+  await assetJson('/pages/assets/upsert-hashes', { hashes: fileMap.map((f) => f.hash) });
+  log('assets uploaded:', toUpload.length, 'new,', fileMap.length - toUpload.length, 'cached');
+
+  const manifest = Object.fromEntries(fileMap.map((f) => [`/${f.rel}`, f.hash]));
+
+  /* 5. build the worker bundle (inner multipart, same shape as wrangler's) */
+  const bindings = [
+    { type: 'kv_namespace', name: 'BT_TORRENTS', namespace_id: process.env.BT_TORRENTS_ID || '72f853bb710140fb9f56cac7d1cc574d' },
+    { type: 'kv_namespace', name: 'BT_TRACKERS', namespace_id: process.env.BT_TRACKERS_ID || '0df9e05ca2f14e8f8c66c629c0ee540a' },
+    { type: 'kv_namespace', name: 'BT_ALERTS', namespace_id: process.env.BT_ALERTS_ID || '1a3a135aec384a2498d983cc41d2a57a' },
+    { type: 'plain_text', name: 'BT_INTERVAL', text: '1800' },
+    { type: 'plain_text', name: 'BT_MIN_INTERVAL', text: '900' },
+    { type: 'plain_text', name: 'BT_TRACKER_ID', text: 'bt-tracker' },
+    { type: 'plain_text', name: 'BT_ANNOUNCE_BUDGET_MS', text: '8000' },
+    { type: 'plain_text', name: 'BT_UPSTREAM_TIMEOUT_MS', text: '2500' }
+  ];
+  const inner = new FormData();
+  inner.append('metadata', new Blob([JSON.stringify({
+    main_module: '_worker.js',
+    compatibility_date: '2024-01-01',
+    bindings
+  })], { type: 'application/json' }));
+  inner.append('_worker.js', new Blob([workerBundle], { type: 'application/javascript+module' }), '_worker.js');
+  const workerBlob = await new Response(inner).blob();
+
+  /* 6. create deployment */
+  const deploymentForm = new FormData();
+  deploymentForm.append('manifest', JSON.stringify(manifest));
+  deploymentForm.append('branch', BRANCH);
+  deploymentForm.append('commit_message', `API deploy ${new Date().toISOString()} (bt-tracker)`);
+  deploymentForm.append('_worker.bundle', workerBlob, '_worker.bundle');
+  deploymentForm.append('_routes.json', new Blob([routes], { type: 'application/json' }), '_routes.json');
+
+  const deployment = await api('POST', `/accounts/${ACCOUNT}/pages/projects/${PROJECT}/deployments`, deploymentForm);
+  log('deployment:', deployment.id, 'url:', deployment.url);
+  if (deployment.aliases) log('aliases:', deployment.aliases.join(', '));
+
+  const productionUrl = `https://${PROJECT}.pages.dev`;
+  log('production URL:', productionUrl);
+  console.log(JSON.stringify({
+    project: PROJECT,
+    productionUrl,
+    deploymentId: deployment.id,
+    deploymentUrl: deployment.url,
+    aliases: deployment.aliases,
+    passwordProtected: !!PASSWORD
+  }, null, 2));
+}
+
+main().catch((e) => {
+  console.error('[cf-pages] FAILED:', e.message);
+  process.exit(1);
+});

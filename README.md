@@ -320,6 +320,13 @@ Pages 适合把管理面板作为静态站点托管，同时用 Pages Functions 
    npx wrangler pages deploy --config wrangler.pages.toml
    ```
 
+   > 没有安装 Wrangler 时，也可以用仓库自带的 Pages API 部署脚本（无需额外依赖）：
+   > ```bash
+   > CF_TOKEN=<api-token> CF_ACCOUNT=<account-id> DASHBOARD_PASSWORD=<面板密码> npm run deploy:pages-api
+   > ```
+   > 脚本会自动创建 Pages 项目、上传 `public/` 资源、打包并上传 `_worker.js`、
+   > 配置 KV/环境变量与面板密码，最后输出 `https://<项目名>.pages.dev`。
+
 3. **本地预览（可选）**
    ```bash
    npx wrangler pages dev public --config wrangler.pages.toml
