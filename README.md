@@ -675,6 +675,22 @@ fetchPeersBatch(infoHash, peerParams, upstreamUrls, budgetMs)
 
 `tracker.js` 里没有任何 `if (isCloudflare)` 平台分支；Node 与 Workers 只是注入不同 adapter。
 
+#### 上游轮转（为什么 1242 个 tracker 不会把 interval 卡在 120s）
+
+如果一次性导入的 tracker 数远大于单次 announce 的查询上限（Cloudflare 免费版 40 个），
+「把剩余全部当作 pending」会让 pending 永远清不空：每轮都补进新的 1000+ 个，
+`interval` 就会永久停留在 120s，而且每次只重复查询列表头部。
+
+因此现在使用**轮转窗口**（`upstreamCursor` 持久化在每个种子的记录上）：
+
+1. 先查上一轮真正没查完的 pending（预算超时/被砍断的）；
+2. 再用游标取至多 `adapter.maxUpstreamsPerCall` 个启用 tracker，游标前进并在末尾回绕；
+3. 每轮实际请求数恒等于 adapter 上限，未查到的 tracker **不是 pending**，而是等下一轮轮转进来。
+
+效果：interval 稳定在 1800s（不会长期压低），全部 tracker 仍会被覆盖到。
+以 1242 个上游为例，每轮 40 个，约 31 轮（正常 30 分钟间隔下约 15 小时）完成一次全量覆盖。
+可用 `node scripts/sim-rotation.mjs` 验证覆盖与间隔行为。
+
 #### 短间隔引导（bootstrap）
 
 当本轮有上游**没查完**（Cloudflare 40 上限截断，或预算耗尽导致部分请求未开始）时：

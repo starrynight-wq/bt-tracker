@@ -70,7 +70,7 @@ const COMPACT_PEER = 6;   // 4 ip + 2 port
 const DEFAULT_BUDGET_MS = 8000;          // client receive timeout ~10 s -> 2 s margin
 const BOOTSTRAP_INTERVAL = 120;          // seconds, only while upstream results are incomplete
 const BOOTSTRAP_WINDOW_FACTOR = 5;       // bootstrapUntil = now + 5 * BOOTSTRAP_INTERVAL
-const MAX_PENDING_UPSTREAMS = 200;       // cap persisted pending list size
+const MAX_PENDING_UPSTREAMS = 2000;      // cap persisted pending list size (rotation keeps it small in practice)
 const MIN_BUDGET_MS = 250;
 const MAX_BUDGET_MS = 30000;
 
@@ -331,7 +331,11 @@ export class Tracker {
        * connection pool. Unqueried URLs are persisted and retried on the next
        * announce.
        */
-      const plannedUrls = await this._collectUpstreamPlan(torrent);
+      const upstreamLimit = this._adapter
+        ? (Number(this._adapter.maxUpstreamsPerCall) > 0 ? Number(this._adapter.maxUpstreamsPerCall) : Number.POSITIVE_INFINITY)
+        : 0;
+      const planInfo = await this._collectUpstreamPlan(torrent, { limit: upstreamLimit });
+      const plannedUrls = planInfo.plan;
       let batch = { results: [], pendingUrls: [] };
       if (this._adapter && plannedUrls.length > 0) {
         /*
@@ -346,6 +350,7 @@ export class Tracker {
           event, compact: 1, numwant
         }, plannedUrls, budgetMs);
       }
+      const nextCursor = planInfo.cursor;
       // collect settled upstream results + mark used trackers
       const extPeers = [];
       const usedUrls = [];
@@ -379,6 +384,7 @@ export class Tracker {
       const bootstrap = this._bootstrapState(torrent, batch.pendingUrls, now);
       torrent.pendingUpstreams = bootstrap.pendingUpstreams;
       torrent.bootstrapUntil = bootstrap.bootstrapUntil;
+      torrent.upstreamCursor = nextCursor;
       torrent.updatedAt = now;
       await this._store.putTorrent(infoHash, torrent);
 
@@ -872,31 +878,59 @@ export class Tracker {
   }
 
   /*
-   * Build the ordered list of enabled upstream URLs to try this round:
-   * previously-pending URLs first (so partially-answered trackers finish
-   * first), then all remaining enabled trackers.
+   * Build the ordered list of upstream URLs to try this round.
+   *
+   * IMPORTANT (rotation): planning every enabled tracker on every announce
+   * breaks the bootstrap state machine when the configured list is much larger
+   * than the per-announce cap (e.g. 1242 trackers with Cloudflare's 40-cap):
+   * the adapter always reports the remaining ~1200 URLs as pending, so the
+   * pending list can never drain, `interval` stays stuck at 120s forever and
+   * the same head of the list is re-queried on every announce.
+   *
+   * Instead we emit at most `limit` URLs per announce:
+   *   1. previously-pending URLs first (finish what we started), then
+   *   2. a rotating window over the enabled list, so every upstream is
+   *      eventually contacted while each announce stays cheap.
+   *
+   * The cursor is persisted on the torrent record (`upstreamCursor`), so the
+   * window keeps advancing across announces.
    */
-  async _collectUpstreamPlan(torrent) {
+  async _collectUpstreamPlan(torrent, { limit = Number.POSITIVE_INFINITY } = {}) {
     const trackers = await this._store.getTrackers();
     const enabled = [];
     for (const [url, cfg] of trackers) {
       if (cfg && cfg.enabled) enabled.push(url);
     }
-    if (enabled.length === 0) return [];
+    if (enabled.length === 0) return { plan: [], enabledCount: 0, cursor: 0 };
+
+    const max = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : enabled.length;
     const enabledSet = new Set(enabled);
     const seen = new Set();
     const plan = [];
+
+    // 1. pending URLs first (skip ones that were disabled/removed since)
     for (const url of torrent.pendingUpstreams || []) {
+      if (plan.length >= max) break;
       if (typeof url !== 'string' || !enabledSet.has(url) || seen.has(url)) continue;
       seen.add(url);
       plan.push(url);
     }
-    for (const url of enabled) {
+
+    // 2. rotating window over the remaining enabled trackers
+    const cursor = Number.isFinite(Number(torrent.upstreamCursor)) && Number(torrent.upstreamCursor) >= 0
+      ? Number(torrent.upstreamCursor) % enabled.length
+      : 0;
+    let nextCursor = cursor;
+    for (let i = 0; i < enabled.length && plan.length < max; i++) {
+      const idx = (cursor + i) % enabled.length;
+      const url = enabled[idx];
       if (seen.has(url)) continue;
       seen.add(url);
       plan.push(url);
+      nextCursor = (idx + 1) % enabled.length;
     }
-    return plan;
+
+    return { plan, enabledCount: enabled.length, cursor: nextCursor };
   }
 
   /*

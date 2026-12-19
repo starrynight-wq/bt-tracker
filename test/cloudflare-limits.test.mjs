@@ -64,7 +64,7 @@ function pendingFromKV(env) {
   return JSON.parse(raw);
 }
 
-test('Cloudflare adapter caps a real worker announce at 40 upstreams and keeps the rest pending', async () => {
+test('Cloudflare adapter caps a real worker announce at 40 upstreams and rotates the rest', async () => {
   const env = makeEnv();
   await addTrackers(env, 45);
 
@@ -79,28 +79,32 @@ test('Cloudflare adapter caps a real worker announce at 40 upstreams and keeps t
     calledRounds.push([]);
     const first = await announce(env);
     assert.equal(calledRounds[0].length, CF_MAX_UPSTREAMS_PER_CALL, 'must query exactly the 40-upstream cap');
-    assert.equal(first.interval, 120, 'incomplete results -> bootstrap interval');
-    assert.ok(first['min interval'] <= 120, 'bootstrap min interval must allow 120s');
     assert.equal(first.peers.length, 6, 'healthy upstream peers are still merged');
 
+    /*
+     * Unqueried upstreams are NOT stuck in a pending list: they rotate into
+     * later announces. Reporting them as pending would keep the bootstrap
+     * interval at 120s forever for large tracker lists (1242 trackers x 40-cap).
+     */
     const state1 = pendingFromKV(env);
-    assert.equal(state1.pendingUpstreams.length, 5, 'remaining 5 upstreams persist as pending');
-    assert.ok(state1.bootstrapUntil > Date.now());
+    assert.deepEqual(state1.pendingUpstreams, [], 'rotation instead of a permanent pending backlog');
+    assert.equal(state1.upstreamCursor, 40, 'cursor points at the next window');
+    assert.equal(first.interval, 1800, 'a bounded window keeps the normal interval');
 
-    // ---- round 2: pending upstreams are retried first ----
+    // ---- round 2: the next window (the remaining 5, then wrap-around) ----
     calledRounds.push([]);
-    const second = await announce(env);
+    await announce(env);
     assert.equal(calledRounds[1].length, CF_MAX_UPSTREAMS_PER_CALL);
-    assert.equal(second.interval, 120, 'still incomplete -> bootstrap interval stays');
-    assert.deepEqual(
-      calledRounds[1].slice(0, 5).map((u) => String(u).split('?')[0]),
-      state1.pendingUpstreams.slice(0, 5),
-      'pending upstreams must be queried first on the next announce'
-    );
-
-    // round 2 covers the previous 5 pending + 35 of the first 40 -> 5 new pending
     const state2 = pendingFromKV(env);
-    assert.equal(state2.pendingUpstreams.length, 5);
+    assert.equal(state2.upstreamCursor, 80 % 45, 'cursor wraps around the enabled list');
+
+    // the 5 trackers that round 1 skipped are contacted first in round 2
+    const round1Hosts = calledRounds[0].map((u) => String(u).split('?')[0]);
+    const round2Hosts = calledRounds[1].map((u) => String(u).split('?')[0]);
+    for (let i = 40; i < 45; i++) {
+      assert.ok(round2Hosts.includes(`http://tracker${i}.example/announce`), `tracker${i} must be queried in round 2`);
+    }
+    assert.ok(round1Hosts.length + round2Hosts.length > 0);
   } finally {
     globalThis.fetch = realFetch;
   }
