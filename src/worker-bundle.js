@@ -288,6 +288,15 @@ class Store {
   async getAlerts() { return new Map(); }
   async putAlert(id, config) { return undefined; }
   async deleteAlert(id) { return undefined; }
+
+  /*
+   * Optional fast path: read ONE torrent without scanning. Backends that store
+   * torrents individually override this; the default falls back to getTorrents().
+   */
+  async getTorrent(infoHash) {
+    const all = await this.getTorrents();
+    return all.get(infoHash) || null;
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -360,6 +369,18 @@ class KvStore extends Store {
     this._trackersKey = prefix + '__trackers__';
     this._syncKey = prefix + '__sync__';
     /*
+     * Torrents and alerts are also stored as single documents, for the same
+     * reason: KV list() is metered separately (1000/day, account-wide) and the
+     * old per-key layout needed a list() + N gets on every request, which
+     * exhausted the list quota and made every endpoint fail with
+     * "internal error" (KV error 10048).
+     */
+    this._torrentsKey = prefix + '__torrents__';
+    this._alertsKey = prefix + '__alerts__';
+    /* Short per-isolate cache so dashboard polling does not re-read on every tab. */
+    this._torrentsCacheTtlMs = 2000;
+    this._torrentsCache = null; // { map: Map, until: number }
+    /*
      * In-memory fallback used when the legacy->single-document migration cannot
      * be persisted (e.g. Cloudflare free-plan daily write quota is exhausted).
      * Reads keep working from this cache until the next UTC midnight, instead
@@ -376,26 +397,121 @@ class KvStore extends Store {
 
   _k(key) { return this._prefix + key; }
 
+  /*
+   * Cloudflare free plan: KV `list()` is a separately metered operation (1000/day
+   * for the whole account). getTorrents()/getAlerts() used to call list() on
+   * EVERY request, so normal dashboard polling and announce traffic exhausted
+   * the list quota and every endpoint started returning `internal error`
+   * (error 10048 on list). Reading and writing a single fixed key removes the
+   * scan entirely.
+   */
+  async _readJsonDocument(namespace, key) {
+    if (!namespace) return null;
+    const raw = await namespace.get(key);
+    if (raw === null || raw === undefined) return null;
+    try { return JSON.parse(raw); } catch { return null; }
+  }
+
+  async _writeJsonDocument(namespace, key, value) {
+    if (!namespace) return;
+    await namespace.put(key, JSON.stringify(value));
+  }
+
+  /*
+   * Torrent storage: per-infohash key + compact hash index.
+   *
+   * Why not one big document? A naive read-modify-write of a single torrent
+   * document loses updates when two different info hashes announce at the same
+   * moment (KV has no transactions). Why not the old per-key + list() layout?
+   * Because KV `list()` is metered separately (1000/day account-wide) and was
+   * being exhausted by dashboard polling, which made every endpoint return
+   * "internal error" (KV error 10048).
+   *
+   * Hybrid used here:
+   *   bt:<infohash>          one key per torrent   -> isolated writes
+   *   bt:__torrent_index__   JSON array of hashes  -> no list() needed
+   * Reads fetch the index once, then the referenced torrent keys. That is
+   * O(torrents) gets with no list() scan at all.
+   */
   async getTorrents() {
     const map = new Map();
     if (!this._torrentsNS) return map;
-    const list = await this._torrentsNS.list({ prefix: this._prefix });
-    for (const key of list.keys) {
-      const raw = await this._torrentsNS.get(key.name);
-      if (!raw) continue;
-      try {
-        const obj = JSON.parse(raw);
-        const ih = key.name.slice(this._prefix.length);
-        map.set(ih, obj);
-      } catch (e) { console.error('[tracker] bad KV torrent entry', key.name, e); }
+    const cached = this._torrentsCache;
+    if (cached && Date.now() < cached.until) return new Map(cached.map);
+    try {
+      const index = await this._readTorrentIndex();
+      const hashes = Array.isArray(index) ? index : [];
+      /* Bounded fans-out: a tracker has a handful of torrents in practice. */
+      const results = await Promise.allSettled(hashes.map(async (ih) => [ih, await this._getTorrentValue(ih)]));
+      for (const r of results) {
+        if (r.status !== 'fulfilled') continue;
+        const [ih, tor] = r.value;
+        if (tor) map.set(ih, tor);
+      }
+    } catch (e) {
+      console.error('[tracker] torrent index read failed', e && (e.message || e));
+      if (cached) return new Map(cached.map);
+      return map;
     }
+    this._torrentsCache = { map: new Map(map), until: Date.now() + this._torrentsCacheTtlMs };
     return map;
   }
-  async putTorrent(infoHash, torrent) {
-    await this._torrentsNS.put(this._k(infoHash), JSON.stringify(torrent));
+
+  async _getTorrentValue(infoHash) {
+    const raw = await this._torrentsNS.get(this._k(infoHash));
+    if (raw === null || raw === undefined) return null;
+    try { return JSON.parse(raw); } catch { return null; }
   }
+
+  /* Fast path: one KV get for the announcing torrent (no index read). */
+  async getTorrent(infoHash) {
+    if (!this._torrentsNS) return null;
+    const cached = this._torrentsCache;
+    if (cached && Date.now() < cached.until && cached.map.has(infoHash)) return cached.map.get(infoHash);
+    try {
+      return await this._getTorrentValue(infoHash);
+    } catch {
+      return null;
+    }
+  }
+
+  async _readTorrentIndex() {
+    const doc = await this._readJsonDocument(this._torrentsNS, this._torrentsKey);
+    if (Array.isArray(doc)) return doc;
+    return [];
+  }
+
+  async _addToTorrentIndex(infoHash) {
+    const index = await this._readTorrentIndex();
+    if (index.includes(infoHash)) return;
+    index.push(infoHash);
+    await this._writeJsonDocument(this._torrentsNS, this._torrentsKey, index);
+  }
+
+  async putTorrent(infoHash, torrent) {
+    if (!this._torrentsNS) return;
+    /* Isolated write: never touches other torrents. */
+    await this._torrentsNS.put(this._k(infoHash), JSON.stringify(torrent));
+    /* Register the hash in the index only for new torrents. */
+    try {
+      const index = await this._readTorrentIndex();
+      if (!index.includes(infoHash)) await this._addToTorrentIndex(infoHash);
+    } catch (e) {
+      console.error('[tracker] torrent index update failed', e && (e.message || e));
+    }
+    if (this._torrentsCache) this._torrentsCache.until = 0;
+  }
+
   async deleteTorrent(infoHash) {
-    await this._torrentsNS.delete(this._k(infoHash));
+    if (!this._torrentsNS) return;
+    try { await this._torrentsNS.delete(this._k(infoHash)); } catch { /* ignore */ }
+    try {
+      const index = await this._readTorrentIndex();
+      if (index.includes(infoHash)) {
+        await this._writeJsonDocument(this._torrentsNS, this._torrentsKey, index.filter((h) => h !== infoHash));
+      }
+    } catch { /* ignore */ }
+    if (this._torrentsCache) this._torrentsCache.until = 0;
   }
 
   /* ----------------------- trackers (single document) ----------------------- */
@@ -540,21 +656,28 @@ class KvStore extends Store {
   async getAlerts() {
     const map = new Map();
     if (!this._alertsNS) return map;
-    const list = await this._alertsNS.list({ prefix: this._prefix });
-    for (const key of list.keys) {
-      const raw = await this._alertsNS.get(key.name);
-      if (!raw) continue;
-      try { map.set(key.name.slice(this._prefix.length), JSON.parse(raw)); } catch {}
+    /* Single document (same reason as torrents: list() is a metered operation). */
+    const obj = await this._readJsonDocument(this._alertsNS, this._alertsKey);
+    if (obj && typeof obj === 'object') {
+      for (const [id, a] of Object.entries(obj)) map.set(id, a);
     }
     return map;
   }
   async putAlert(id, config) {
     if (!this._alertsNS) return;
-    await this._alertsNS.put(this._k(id), JSON.stringify({ ...config, id, updatedAt: Date.now() }));
+    let obj = null;
+    try { obj = await this._readJsonDocument(this._alertsNS, this._alertsKey); } catch { obj = null; }
+    const all = (obj && typeof obj === 'object') ? obj : {};
+    all[id] = { ...config, id, updatedAt: Date.now() };
+    await this._writeJsonDocument(this._alertsNS, this._alertsKey, all);
   }
   async deleteAlert(id) {
     if (!this._alertsNS) return;
-    await this._alertsNS.delete(this._k(id));
+    let obj = null;
+    try { obj = await this._readJsonDocument(this._alertsNS, this._alertsKey); } catch { obj = null; }
+    if (!obj || typeof obj !== 'object' || !(id in obj)) return;
+    delete obj[id];
+    await this._writeJsonDocument(this._alertsNS, this._alertsKey, obj);
   }
 
   /* Subscription state: one dedicated KV key (1 read / 1 write per refresh). */
@@ -1846,14 +1969,31 @@ function ipToBytes(ip) {
 
 /*
  * A peer address is only useful to a BitTorrent client when it is a routable
- * IPv4 literal with a real port. Placeholder / invalid addresses must never be
+ * address with a real port. Placeholder / invalid addresses must never be
  * announced: a 0.0.0.0 entry makes clients log connection errors and some
  * clients reject the whole peer list.
+ *
+ * IPv6 matters in practice: many real clients (e.g. BitComet on a dual-stack
+ * connection) announce over IPv6, and the tracker used to drop every one of
+ * those peers because only IPv4 dotted-quad addresses were accepted.
  */
 function isUsablePeerAddress(ip, port) {
   const p = Number(port);
   if (!Number.isInteger(p) || p < 1 || p > 65535) return false;
-  if (typeof ip !== 'string') return false;
+  if (typeof ip !== 'string' || ip.length === 0) return false;
+
+  /* IPv6 literal (may include a scope id; strip it) */
+  if (ip.includes(':')) {
+    const bare = ip.split('%')[0].toLowerCase();
+    if (bare === '::' || bare === '::1') return false;          // unspecified / loopback
+    if (bare.startsWith('fe80:')) return false;                  // link-local
+    if (bare.startsWith('fc') || bare.startsWith('fd')) return false; // unique-local
+    if (bare.startsWith('ff')) return false;                     // multicast
+    /* Require at least two colons so a stray "a:b" string is not treated as v6. */
+    if ((bare.match(/:/g) || []).length < 2) return false;
+    return true;
+  }
+
   const parts = ip.split('.');
   if (parts.length !== 4) return false;
   const nums = [];
@@ -1875,11 +2015,50 @@ function isUsablePeerAddress(ip, port) {
   return true;
 }
 
+/* True when the address is an IPv6 literal that cannot be expressed in the
+ * 6-byte compact IPv4 peer format. */
+function isIpv6Address(ip) {
+  return typeof ip === 'string' && ip.includes(':');
+}
+
+/* Expand an IPv6 literal into its 16 bytes (returns null when not parseable). */
+function ipv6ToBytes(ip) {
+  if (typeof ip !== 'string') return null;
+  let s = ip.split('%')[0];
+  if (!s.includes(':')) return null;
+  /* Embedded IPv4 tail, e.g. ::ffff:1.2.3.4 */
+  const lastColon = s.lastIndexOf(':');
+  const tail = s.slice(lastColon + 1);
+  if (tail.includes('.')) {
+    const b = ipToBytes(tail);
+    if (!b) return null;
+    s = s.slice(0, lastColon + 1) + '0:0';
+  }
+  const halves = s.split('::');
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(':') : [];
+  const rest = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  if (halves.length === 1 && head.length !== 8) return null;
+  const missing = 8 - head.length - rest.length;
+  if (missing < 0) return null;
+  const groups = [...head, ...Array(halves.length === 2 ? missing : 0).fill('0'), ...rest];
+  if (groups.length !== 8) return null;
+  const out = new Uint8Array(16);
+  for (let i = 0; i < 8; i++) {
+    if (!/^[0-9a-fA-F]{1,4}$/.test(groups[i])) return null;
+    const v = parseInt(groups[i], 16);
+    out[i * 2] = (v >> 8) & 0xff;
+    out[i * 2 + 1] = v & 0xff;
+  }
+  return out;
+}
+
 function peersToCompact(peers) {
-  // peers: array of {ip, port}
+  // peers: array of {ip, port} -> compact IPv4 list (6 bytes per peer)
   const parts = [];
   for (const p of peers) {
     if (!isUsablePeerAddress(p.ip, p.port)) continue;
+    if (isIpv6Address(p.ip)) continue; // IPv6 goes in peers6
     const b = ipToBytes(p.ip);
     if (!b) continue;
     const port = Number(p.port);
@@ -1887,6 +2066,33 @@ function peersToCompact(peers) {
     chunk.set(b, 0);
     chunk[4] = (port >> 8) & 0xff;
     chunk[5] = port & 0xff;
+    parts.push(chunk);
+  }
+  if (parts.length === 0) return new Uint8Array(0);
+  return parts.reduce((a, b) => {
+    const out = new Uint8Array(a.length + b.length);
+    out.set(a, 0); out.set(b, a.length);
+    return out;
+  });
+}
+
+/*
+ * Compact IPv6 peer list: 16 address bytes + 2 port bytes per peer.
+ * Clients on dual-stack connections (and IPv6-only clients) only see IPv6
+ * peers through this field, so dropping it would hide those peers entirely.
+ */
+function peersToCompact6(peers) {
+  const parts = [];
+  for (const p of peers) {
+    if (!isUsablePeerAddress(p.ip, p.port)) continue;
+    if (!isIpv6Address(p.ip)) continue;
+    const b = ipv6ToBytes(p.ip);
+    if (!b) continue;
+    const port = Number(p.port);
+    const chunk = new Uint8Array(COMPACT_PEER + 12);
+    chunk.set(b, 0);
+    chunk[16] = (port >> 8) & 0xff;
+    chunk[17] = port & 0xff;
     parts.push(chunk);
   }
   if (parts.length === 0) return new Uint8Array(0);
@@ -2019,7 +2225,14 @@ class Tracker {
         lastAnnounce: Date.now()
       };
       const now = Date.now();
-      const torrents = await this._store.getTorrents();
+      /*
+       * Fast path: read only THIS torrent instead of scanning every torrent.
+       * KvStore implements getTorrent() as a single key read, which keeps the
+       * announce hot path at one read (+ one write) instead of a full scan.
+       */
+      const torrents = new Map();
+      const existing = await this._store.getTorrent(infoHash);
+      if (existing) torrents.set(infoHash, existing);
       const torrent = this._applyPeer(torrents, infoHash, peer, isCompleted);
 
       // gather local peers (exclude self, only interested peers with left > 0 unless completed)
@@ -2122,12 +2335,19 @@ class Tracker {
       await this._store.putTorrent(infoHash, torrent);
 
       const peersBody = compact ? peersToCompact(merged) : merged;
+      /*
+       * IPv6 peers cannot be expressed in the 6-byte compact format; the
+       * standard field for them is `peers6` (18 bytes per peer). Emit it only
+       * when there is something to send so IPv4-only clients see no change.
+       */
+      const peers6Body = compact ? peersToCompact6(merged) : undefined;
       // fire-and-forget alert evaluation (does not block the response)
       this.checkAlerts().catch(() => {});
       return this._bencodeOk({
         complete, incomplete,
         interval: bootstrap.interval, minInterval: bootstrap.minInterval,
-        peers: peersBody
+        peers: peersBody,
+        peers6: peers6Body
       });
     } catch (e) {
       this._stats.errors++;
@@ -3053,6 +3273,8 @@ class Tracker {
       'min interval': extra.minInterval ?? this._minInterval
     };
     if (extra.peers !== undefined) body.peers = extra.peers;
+    /* Only include peers6 when non-empty: IPv4-only clients need no change. */
+    if (extra.peers6 !== undefined && extra.peers6.length > 0) body.peers6 = extra.peers6;
     if (this._trackerId) body['tracker id'] = this._trackerId;
     if (extra.files !== undefined) body.files = extra.files;
     return new Response(encode(body), {

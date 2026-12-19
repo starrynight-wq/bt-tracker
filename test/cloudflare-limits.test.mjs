@@ -59,6 +59,7 @@ async function announce(env) {
 }
 
 function pendingFromKV(env) {
+  /* Torrents: one key per infohash (`bt:<hash>`) + a hash index document. */
   const raw = env.BT_TORRENTS.map.get('bt:' + INFO_HASH);
   if (!raw) return null;
   return JSON.parse(raw);

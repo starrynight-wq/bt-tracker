@@ -180,14 +180,31 @@ function ipToBytes(ip) {
 
 /*
  * A peer address is only useful to a BitTorrent client when it is a routable
- * IPv4 literal with a real port. Placeholder / invalid addresses must never be
+ * address with a real port. Placeholder / invalid addresses must never be
  * announced: a 0.0.0.0 entry makes clients log connection errors and some
  * clients reject the whole peer list.
+ *
+ * IPv6 matters in practice: many real clients (e.g. BitComet on a dual-stack
+ * connection) announce over IPv6, and the tracker used to drop every one of
+ * those peers because only IPv4 dotted-quad addresses were accepted.
  */
 function isUsablePeerAddress(ip, port) {
   const p = Number(port);
   if (!Number.isInteger(p) || p < 1 || p > 65535) return false;
-  if (typeof ip !== 'string') return false;
+  if (typeof ip !== 'string' || ip.length === 0) return false;
+
+  /* IPv6 literal (may include a scope id; strip it) */
+  if (ip.includes(':')) {
+    const bare = ip.split('%')[0].toLowerCase();
+    if (bare === '::' || bare === '::1') return false;          // unspecified / loopback
+    if (bare.startsWith('fe80:')) return false;                  // link-local
+    if (bare.startsWith('fc') || bare.startsWith('fd')) return false; // unique-local
+    if (bare.startsWith('ff')) return false;                     // multicast
+    /* Require at least two colons so a stray "a:b" string is not treated as v6. */
+    if ((bare.match(/:/g) || []).length < 2) return false;
+    return true;
+  }
+
   const parts = ip.split('.');
   if (parts.length !== 4) return false;
   const nums = [];
@@ -209,11 +226,50 @@ function isUsablePeerAddress(ip, port) {
   return true;
 }
 
+/* True when the address is an IPv6 literal that cannot be expressed in the
+ * 6-byte compact IPv4 peer format. */
+function isIpv6Address(ip) {
+  return typeof ip === 'string' && ip.includes(':');
+}
+
+/* Expand an IPv6 literal into its 16 bytes (returns null when not parseable). */
+function ipv6ToBytes(ip) {
+  if (typeof ip !== 'string') return null;
+  let s = ip.split('%')[0];
+  if (!s.includes(':')) return null;
+  /* Embedded IPv4 tail, e.g. ::ffff:1.2.3.4 */
+  const lastColon = s.lastIndexOf(':');
+  const tail = s.slice(lastColon + 1);
+  if (tail.includes('.')) {
+    const b = ipToBytes(tail);
+    if (!b) return null;
+    s = s.slice(0, lastColon + 1) + '0:0';
+  }
+  const halves = s.split('::');
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(':') : [];
+  const rest = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  if (halves.length === 1 && head.length !== 8) return null;
+  const missing = 8 - head.length - rest.length;
+  if (missing < 0) return null;
+  const groups = [...head, ...Array(halves.length === 2 ? missing : 0).fill('0'), ...rest];
+  if (groups.length !== 8) return null;
+  const out = new Uint8Array(16);
+  for (let i = 0; i < 8; i++) {
+    if (!/^[0-9a-fA-F]{1,4}$/.test(groups[i])) return null;
+    const v = parseInt(groups[i], 16);
+    out[i * 2] = (v >> 8) & 0xff;
+    out[i * 2 + 1] = v & 0xff;
+  }
+  return out;
+}
+
 function peersToCompact(peers) {
-  // peers: array of {ip, port}
+  // peers: array of {ip, port} -> compact IPv4 list (6 bytes per peer)
   const parts = [];
   for (const p of peers) {
     if (!isUsablePeerAddress(p.ip, p.port)) continue;
+    if (isIpv6Address(p.ip)) continue; // IPv6 goes in peers6
     const b = ipToBytes(p.ip);
     if (!b) continue;
     const port = Number(p.port);
@@ -221,6 +277,33 @@ function peersToCompact(peers) {
     chunk.set(b, 0);
     chunk[4] = (port >> 8) & 0xff;
     chunk[5] = port & 0xff;
+    parts.push(chunk);
+  }
+  if (parts.length === 0) return new Uint8Array(0);
+  return parts.reduce((a, b) => {
+    const out = new Uint8Array(a.length + b.length);
+    out.set(a, 0); out.set(b, a.length);
+    return out;
+  });
+}
+
+/*
+ * Compact IPv6 peer list: 16 address bytes + 2 port bytes per peer.
+ * Clients on dual-stack connections (and IPv6-only clients) only see IPv6
+ * peers through this field, so dropping it would hide those peers entirely.
+ */
+function peersToCompact6(peers) {
+  const parts = [];
+  for (const p of peers) {
+    if (!isUsablePeerAddress(p.ip, p.port)) continue;
+    if (!isIpv6Address(p.ip)) continue;
+    const b = ipv6ToBytes(p.ip);
+    if (!b) continue;
+    const port = Number(p.port);
+    const chunk = new Uint8Array(COMPACT_PEER + 12);
+    chunk.set(b, 0);
+    chunk[16] = (port >> 8) & 0xff;
+    chunk[17] = port & 0xff;
     parts.push(chunk);
   }
   if (parts.length === 0) return new Uint8Array(0);
@@ -353,7 +436,14 @@ export class Tracker {
         lastAnnounce: Date.now()
       };
       const now = Date.now();
-      const torrents = await this._store.getTorrents();
+      /*
+       * Fast path: read only THIS torrent instead of scanning every torrent.
+       * KvStore implements getTorrent() as a single key read, which keeps the
+       * announce hot path at one read (+ one write) instead of a full scan.
+       */
+      const torrents = new Map();
+      const existing = await this._store.getTorrent(infoHash);
+      if (existing) torrents.set(infoHash, existing);
       const torrent = this._applyPeer(torrents, infoHash, peer, isCompleted);
 
       // gather local peers (exclude self, only interested peers with left > 0 unless completed)
@@ -456,12 +546,19 @@ export class Tracker {
       await this._store.putTorrent(infoHash, torrent);
 
       const peersBody = compact ? peersToCompact(merged) : merged;
+      /*
+       * IPv6 peers cannot be expressed in the 6-byte compact format; the
+       * standard field for them is `peers6` (18 bytes per peer). Emit it only
+       * when there is something to send so IPv4-only clients see no change.
+       */
+      const peers6Body = compact ? peersToCompact6(merged) : undefined;
       // fire-and-forget alert evaluation (does not block the response)
       this.checkAlerts().catch(() => {});
       return this._bencodeOk({
         complete, incomplete,
         interval: bootstrap.interval, minInterval: bootstrap.minInterval,
-        peers: peersBody
+        peers: peersBody,
+        peers6: peers6Body
       });
     } catch (e) {
       this._stats.errors++;
@@ -1387,6 +1484,8 @@ export class Tracker {
       'min interval': extra.minInterval ?? this._minInterval
     };
     if (extra.peers !== undefined) body.peers = extra.peers;
+    /* Only include peers6 when non-empty: IPv4-only clients need no change. */
+    if (extra.peers6 !== undefined && extra.peers6.length > 0) body.peers6 = extra.peers6;
     if (this._trackerId) body['tracker id'] = this._trackerId;
     if (extra.files !== undefined) body.files = extra.files;
     return new Response(encode(body), {

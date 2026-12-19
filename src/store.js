@@ -122,6 +122,15 @@ export class Store {
   async getAlerts() { return new Map(); }
   async putAlert(id, config) { return undefined; }
   async deleteAlert(id) { return undefined; }
+
+  /*
+   * Optional fast path: read ONE torrent without scanning. Backends that store
+   * torrents individually override this; the default falls back to getTorrents().
+   */
+  async getTorrent(infoHash) {
+    const all = await this.getTorrents();
+    return all.get(infoHash) || null;
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -194,6 +203,18 @@ export class KvStore extends Store {
     this._trackersKey = prefix + '__trackers__';
     this._syncKey = prefix + '__sync__';
     /*
+     * Torrents and alerts are also stored as single documents, for the same
+     * reason: KV list() is metered separately (1000/day, account-wide) and the
+     * old per-key layout needed a list() + N gets on every request, which
+     * exhausted the list quota and made every endpoint fail with
+     * "internal error" (KV error 10048).
+     */
+    this._torrentsKey = prefix + '__torrents__';
+    this._alertsKey = prefix + '__alerts__';
+    /* Short per-isolate cache so dashboard polling does not re-read on every tab. */
+    this._torrentsCacheTtlMs = 2000;
+    this._torrentsCache = null; // { map: Map, until: number }
+    /*
      * In-memory fallback used when the legacy->single-document migration cannot
      * be persisted (e.g. Cloudflare free-plan daily write quota is exhausted).
      * Reads keep working from this cache until the next UTC midnight, instead
@@ -210,26 +231,121 @@ export class KvStore extends Store {
 
   _k(key) { return this._prefix + key; }
 
+  /*
+   * Cloudflare free plan: KV `list()` is a separately metered operation (1000/day
+   * for the whole account). getTorrents()/getAlerts() used to call list() on
+   * EVERY request, so normal dashboard polling and announce traffic exhausted
+   * the list quota and every endpoint started returning `internal error`
+   * (error 10048 on list). Reading and writing a single fixed key removes the
+   * scan entirely.
+   */
+  async _readJsonDocument(namespace, key) {
+    if (!namespace) return null;
+    const raw = await namespace.get(key);
+    if (raw === null || raw === undefined) return null;
+    try { return JSON.parse(raw); } catch { return null; }
+  }
+
+  async _writeJsonDocument(namespace, key, value) {
+    if (!namespace) return;
+    await namespace.put(key, JSON.stringify(value));
+  }
+
+  /*
+   * Torrent storage: per-infohash key + compact hash index.
+   *
+   * Why not one big document? A naive read-modify-write of a single torrent
+   * document loses updates when two different info hashes announce at the same
+   * moment (KV has no transactions). Why not the old per-key + list() layout?
+   * Because KV `list()` is metered separately (1000/day account-wide) and was
+   * being exhausted by dashboard polling, which made every endpoint return
+   * "internal error" (KV error 10048).
+   *
+   * Hybrid used here:
+   *   bt:<infohash>          one key per torrent   -> isolated writes
+   *   bt:__torrent_index__   JSON array of hashes  -> no list() needed
+   * Reads fetch the index once, then the referenced torrent keys. That is
+   * O(torrents) gets with no list() scan at all.
+   */
   async getTorrents() {
     const map = new Map();
     if (!this._torrentsNS) return map;
-    const list = await this._torrentsNS.list({ prefix: this._prefix });
-    for (const key of list.keys) {
-      const raw = await this._torrentsNS.get(key.name);
-      if (!raw) continue;
-      try {
-        const obj = JSON.parse(raw);
-        const ih = key.name.slice(this._prefix.length);
-        map.set(ih, obj);
-      } catch (e) { console.error('[tracker] bad KV torrent entry', key.name, e); }
+    const cached = this._torrentsCache;
+    if (cached && Date.now() < cached.until) return new Map(cached.map);
+    try {
+      const index = await this._readTorrentIndex();
+      const hashes = Array.isArray(index) ? index : [];
+      /* Bounded fans-out: a tracker has a handful of torrents in practice. */
+      const results = await Promise.allSettled(hashes.map(async (ih) => [ih, await this._getTorrentValue(ih)]));
+      for (const r of results) {
+        if (r.status !== 'fulfilled') continue;
+        const [ih, tor] = r.value;
+        if (tor) map.set(ih, tor);
+      }
+    } catch (e) {
+      console.error('[tracker] torrent index read failed', e && (e.message || e));
+      if (cached) return new Map(cached.map);
+      return map;
     }
+    this._torrentsCache = { map: new Map(map), until: Date.now() + this._torrentsCacheTtlMs };
     return map;
   }
-  async putTorrent(infoHash, torrent) {
-    await this._torrentsNS.put(this._k(infoHash), JSON.stringify(torrent));
+
+  async _getTorrentValue(infoHash) {
+    const raw = await this._torrentsNS.get(this._k(infoHash));
+    if (raw === null || raw === undefined) return null;
+    try { return JSON.parse(raw); } catch { return null; }
   }
+
+  /* Fast path: one KV get for the announcing torrent (no index read). */
+  async getTorrent(infoHash) {
+    if (!this._torrentsNS) return null;
+    const cached = this._torrentsCache;
+    if (cached && Date.now() < cached.until && cached.map.has(infoHash)) return cached.map.get(infoHash);
+    try {
+      return await this._getTorrentValue(infoHash);
+    } catch {
+      return null;
+    }
+  }
+
+  async _readTorrentIndex() {
+    const doc = await this._readJsonDocument(this._torrentsNS, this._torrentsKey);
+    if (Array.isArray(doc)) return doc;
+    return [];
+  }
+
+  async _addToTorrentIndex(infoHash) {
+    const index = await this._readTorrentIndex();
+    if (index.includes(infoHash)) return;
+    index.push(infoHash);
+    await this._writeJsonDocument(this._torrentsNS, this._torrentsKey, index);
+  }
+
+  async putTorrent(infoHash, torrent) {
+    if (!this._torrentsNS) return;
+    /* Isolated write: never touches other torrents. */
+    await this._torrentsNS.put(this._k(infoHash), JSON.stringify(torrent));
+    /* Register the hash in the index only for new torrents. */
+    try {
+      const index = await this._readTorrentIndex();
+      if (!index.includes(infoHash)) await this._addToTorrentIndex(infoHash);
+    } catch (e) {
+      console.error('[tracker] torrent index update failed', e && (e.message || e));
+    }
+    if (this._torrentsCache) this._torrentsCache.until = 0;
+  }
+
   async deleteTorrent(infoHash) {
-    await this._torrentsNS.delete(this._k(infoHash));
+    if (!this._torrentsNS) return;
+    try { await this._torrentsNS.delete(this._k(infoHash)); } catch { /* ignore */ }
+    try {
+      const index = await this._readTorrentIndex();
+      if (index.includes(infoHash)) {
+        await this._writeJsonDocument(this._torrentsNS, this._torrentsKey, index.filter((h) => h !== infoHash));
+      }
+    } catch { /* ignore */ }
+    if (this._torrentsCache) this._torrentsCache.until = 0;
   }
 
   /* ----------------------- trackers (single document) ----------------------- */
@@ -374,21 +490,28 @@ export class KvStore extends Store {
   async getAlerts() {
     const map = new Map();
     if (!this._alertsNS) return map;
-    const list = await this._alertsNS.list({ prefix: this._prefix });
-    for (const key of list.keys) {
-      const raw = await this._alertsNS.get(key.name);
-      if (!raw) continue;
-      try { map.set(key.name.slice(this._prefix.length), JSON.parse(raw)); } catch {}
+    /* Single document (same reason as torrents: list() is a metered operation). */
+    const obj = await this._readJsonDocument(this._alertsNS, this._alertsKey);
+    if (obj && typeof obj === 'object') {
+      for (const [id, a] of Object.entries(obj)) map.set(id, a);
     }
     return map;
   }
   async putAlert(id, config) {
     if (!this._alertsNS) return;
-    await this._alertsNS.put(this._k(id), JSON.stringify({ ...config, id, updatedAt: Date.now() }));
+    let obj = null;
+    try { obj = await this._readJsonDocument(this._alertsNS, this._alertsKey); } catch { obj = null; }
+    const all = (obj && typeof obj === 'object') ? obj : {};
+    all[id] = { ...config, id, updatedAt: Date.now() };
+    await this._writeJsonDocument(this._alertsNS, this._alertsKey, all);
   }
   async deleteAlert(id) {
     if (!this._alertsNS) return;
-    await this._alertsNS.delete(this._k(id));
+    let obj = null;
+    try { obj = await this._readJsonDocument(this._alertsNS, this._alertsKey); } catch { obj = null; }
+    if (!obj || typeof obj !== 'object' || !(id in obj)) return;
+    delete obj[id];
+    await this._writeJsonDocument(this._alertsNS, this._alertsKey, obj);
   }
 
   /* Subscription state: one dedicated KV key (1 read / 1 write per refresh). */
