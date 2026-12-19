@@ -80,6 +80,8 @@ export default {
        */
       if (path === '/announce') {
         tracker.maybeSyncTrackers().catch(() => {});
+        /* Lazy availability maintenance: expire cooldowns / delete stopped trackers. */
+        tracker.maintainUpstreamHealth().catch(() => {});
       }
       return tracker.handleRequest(request, {
         budgetMs,
@@ -198,6 +200,13 @@ async function adminHandler(request, tracker, url) {
       if (method !== 'GET') return json({ ok: false, error: 'method not allowed' }, 405);
       const r = await tracker.probeUpstreams({ limit: query.limit });
       return json(r, r.ok ? 200 : 400);
+    }
+
+    // upstream availability state (health rules) + manual maintenance
+    if (path === '/admin/upstreams/health') {
+      if (method === 'GET') return json(await tracker.getUpstreamHealth());
+      if (method === 'POST') return json(await tracker.maintainUpstreamHealth());
+      return json({ ok: false, error: 'method not allowed' }, 405);
     }
 
     const m = path.match(/^\/admin\/trackers\/(.+)$/);

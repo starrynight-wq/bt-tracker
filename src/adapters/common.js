@@ -51,12 +51,25 @@ export function parseAnnounceResponse(bytes) {
   try {
     decoded = decodeSync(bytes);
   } catch {
-    return { ok: false, error: 'invalid bencode' };
+    return { ok: false, kind: 'invalid', error: 'invalid bencode' };
   }
-  if (!decoded || typeof decoded !== 'object') return { ok: false, error: 'invalid announce body' };
+  if (!decoded || typeof decoded !== 'object') {
+    return { ok: false, kind: 'invalid', error: 'invalid announce body' };
+  }
   if (decoded['failure reason'] !== undefined) {
     const reason = decoded['failure reason'];
-    return { ok: false, error: typeof reason === 'string' ? reason : 'upstream failure' };
+    /*
+     * A tracker that speaks bencode and returns `failure reason` is ALIVE. It
+     * may be rate limiting ("retry after 1800 seconds") or refusing a private
+     * torrent — never count that as a dead host.
+     * See src/tracker-health.js classifyResult().
+     */
+    return {
+      ok: false,
+      kind: 'protocol',
+      failureReason: typeof reason === 'string' ? reason : 'upstream failure',
+      error: typeof reason === 'string' ? reason : 'upstream failure'
+    };
   }
 
   const peers = [];
@@ -77,6 +90,10 @@ export function parseAnnounceResponse(bytes) {
       const ip = [p[i], p[i + 1], p[i + 2], p[i + 3]].join('.');
       peers.push({ ip, port: (p[i + 4] << 8) | p[i + 5], peerId: 'ext' });
     }
+  } else if (p !== undefined && p !== null) {
+    // Wrong peer encoding (e.g. a text field) means the response does not
+    // conform to the tracker protocol.
+    return { ok: false, kind: 'invalid', error: 'invalid peers field' };
   }
   return {
     ok: true,
@@ -143,7 +160,7 @@ export function fetchAnnounce(url, params, timeoutMs, fetchImpl = fetch, userAge
   const timeoutPromise = new Promise((resolve) => {
     timer = setTimeout(() => {
       try { if (controller) controller.abort(); } catch { /* ignore */ }
-      resolve({ ok: false, error: 'timeout' });
+      resolve({ ok: false, kind: 'network', error: 'timeout' });
     }, Math.max(1, timeoutMs));
   });
   const work = (async () => {
@@ -153,12 +170,20 @@ export function fetchAnnounce(url, params, timeoutMs, fetchImpl = fetch, userAge
         headers: { 'User-Agent': userAgent },
         ...(controller ? { signal: controller.signal } : {})
       });
-      if (!res || !res.ok) return { ok: false, error: `http ${res && res.status}` };
+      if (!res) return { ok: false, kind: 'network', error: 'no response' };
+      if (!res.ok) {
+        // 4xx/5xx web error pages: the tracker did not produce a valid announce.
+        return { ok: false, kind: 'http', status: res.status, error: `http ${res.status}` };
+      }
       const body = new Uint8Array(await res.arrayBuffer());
+      if (body.length === 0) {
+        // An empty body is not a conforming announce response.
+        return { ok: false, kind: 'invalid', error: 'empty response body' };
+      }
       return parseAnnounceResponse(body);
     } catch (e) {
       const aborted = e && (e.name === 'AbortError' || e.name === 'TimeoutError');
-      return { ok: false, error: aborted ? 'timeout' : 'fetch failed' };
+      return { ok: false, kind: 'network', error: aborted ? 'timeout' : 'fetch failed' };
     } finally {
       clearTimeout(timer);
     }
@@ -223,7 +248,7 @@ export async function runUpstreamBatch({
         const r = await fetchAnnounce(planned[index], peerParams, timeoutMs, fetchImpl);
         results[index] = { ...r, url: planned[index], timeoutMs };
       } catch (e) {
-        results[index] = { ok: false, url: planned[index], error: 'adapter error' };
+        results[index] = { ok: false, kind: 'network', url: planned[index], error: 'adapter error' };
       }
     }
   }

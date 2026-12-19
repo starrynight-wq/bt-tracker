@@ -138,6 +138,22 @@
     <div id="trackerTodayList" class="loading">加载中...</div>
   </section>
 
+  <!-- 上游可用性状态 -->
+  <section class="section">
+    <div class="section-title" style="justify-content:space-between;">
+      <span>🩺 上游可用性</span>
+      <button class="btn btn-sm" onclick="loadUpstreamHealth()">刷新</button>
+    </div>
+    <p class="muted" style="margin-bottom:12px;">
+      自动判定规则：1 小时内连续 5 次无合规响应 → 暂时不可用（12 小时不请求）；
+      7 天内 3 次暂时不可用 → 长期不可用（30 天不请求）；
+      180 天内 3 次长期不可用 → 停止服务（禁用，180 天后删除）。
+      <br>「无合规响应」包括 4xx/5xx、超时、无法解析、不可达；<b>不</b>包括「返回合法但无 peer」或「要求稍后再试」。
+    </p>
+    <div id="upstreamHealthSummary" class="bulk-hint"></div>
+    <div id="upstreamHealthList" class="loading">加载中...</div>
+  </section>
+
   <!-- 自动更新 Tracker 列表（订阅） -->
   <section class="section">
     <div class="section-title">🔄 自动更新 Tracker 列表</div>
@@ -291,6 +307,54 @@ async function loadStats() {
     document.getElementById('statUptime').textContent = h + 'h ' + m + 'm';
   } catch (e) {
     console.error(e);
+  }
+}
+
+/* ------------------------- 上游可用性 ------------------------- */
+
+const HEALTH_LABELS = {
+  ok: { cls: 'badge-ok', text: '正常' },
+  temporarily_unavailable: { cls: 'badge-warn', text: '暂时不可用' },
+  longterm_unavailable: { cls: 'badge-bad', text: '长期不可用' },
+  stopped: { cls: 'badge-bad', text: '停止服务' }
+};
+
+async function loadUpstreamHealth() {
+  const listEl = document.getElementById('upstreamHealthList');
+  const summaryEl = document.getElementById('upstreamHealthSummary');
+  try {
+    const r = await api('/admin/upstreams/health');
+    const items = (r.trackers || []).filter((t) => t.state !== 'ok' || !t.available);
+    const by = r.byState || {};
+    summaryEl.textContent =
+      `共 ${r.count} 个上游 · 正常 ${by.ok || 0} · 暂时不可用 ${by.temporarily_unavailable || 0}` +
+      ` · 长期不可用 ${by.longterm_unavailable || 0} · 停止服务 ${by.stopped || 0}`;
+
+    if (items.length === 0) {
+      listEl.innerHTML = '<div class="empty">所有上游目前均正常。</div>';
+      return;
+    }
+    items.sort((a, b) => (a.state === b.state ? 0 : a.state === 'ok' ? 1 : -1));
+    let html = '<table><thead><tr><th>URL</th><th>状态</th><th>1h 失败</th><th>7d 标记</th><th>180d 标记</th><th>恢复/删除</th><th>最近错误</th></tr></thead><tbody>';
+    for (const t of items) {
+      const meta = HEALTH_LABELS[t.state] || { cls: 'badge-warn', text: t.state };
+      const when = t.state === 'stopped'
+        ? (t.deleteAfter ? '删除于 ' + new Date(t.deleteAfter).toLocaleDateString() : '-')
+        : (t.unavailableUntil ? (t.available ? '可重试' : '恢复于 ' + new Date(t.unavailableUntil).toLocaleString()) : '-');
+      html += `<tr>
+        <td><span class="hash" title="${t.url}">${t.url.length > 60 ? t.url.slice(0, 57) + '...' : t.url}</span></td>
+        <td><span class="badge ${meta.cls}">${meta.text}</span></td>
+        <td class="muted">${t.failureCount1h || 0}/5</td>
+        <td class="muted">${t.tempMarks7d || 0}/3</td>
+        <td class="muted">${t.longtermMarks180d || 0}/3</td>
+        <td class="muted">${when}</td>
+        <td class="muted">${t.lastError ? escapeHtml(t.lastError).slice(0, 40) : '-'}${t.lastErrorKind ? ' (' + t.lastErrorKind + ')' : ''}</td>
+      </tr>`;
+    }
+    html += '</tbody></table>';
+    listEl.innerHTML = html;
+  } catch (e) {
+    listEl.innerHTML = '<div class="empty status-bad">加载失败: ' + e.message + '</div>';
   }
 }
 
@@ -684,12 +748,14 @@ function escapeHtml(s) {
 document.addEventListener('DOMContentLoaded', () => {
   loadStats();
   loadTodayTrackers();
+  loadUpstreamHealth();
   loadSyncConfig();
   loadTrackers();
   loadAlerts();
   loadTorrents();
   setInterval(loadStats, 15000);
   setInterval(loadTodayTrackers, 30000);
+  setInterval(loadUpstreamHealth, 60000);
   setInterval(loadSyncConfig, 60000);
   setInterval(loadTrackers, 30000);
   setInterval(loadAlerts, 30000);

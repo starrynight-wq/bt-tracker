@@ -62,6 +62,15 @@ import {
   SYNC_MODE_REPLACE
 } from './tracker-list-sync.js';
 import {
+  HEALTH_STATE,
+  emptyHealth,
+  classifyResult,
+  isTrackerAvailable,
+  describeHealth,
+  recordOutcome,
+  maintainHealth
+} from './tracker-health.js';
+import {
   fetchTrackerLists,
   parseTrackerListText,
   MAX_TRACKER_LIST_SOURCES,
@@ -411,6 +420,19 @@ export class Tracker {
       }
       if (usedUrls.length > 0) {
         try { await this._store.touchTrackers(usedUrls); } catch (e) { console.error('[tracker] touchTrackers failed', e); }
+      }
+
+      /*
+       * Health bookkeeping for the upstreams we actually contacted. Runs on the
+       * normal request path (no scheduler), exactly as specified: any client
+       * request may update availability state.
+       */
+      if (batch.results.length > 0) {
+        try {
+          await this._recordUpstreamHealth(batch.results, now);
+        } catch (e) {
+          console.error('[tracker] upstream health update failed', e);
+        }
       }
 
       // simple Set<ip:port> de-duplication (cheap for the Workers CPU budget)
@@ -1057,6 +1079,11 @@ export class Tracker {
   /*
    * Build the ordered list of upstream URLs to try this round.
    *
+   * Only trackers that are currently AVAILABLE are planned: trackers under a
+   * health penalty (temporarily / long-term unavailable / stopped) are skipped
+   * entirely so a large list cannot burn the per-announce budget on dead hosts.
+   * See src/tracker-health.js for the rules.
+   *
    * IMPORTANT (rotation): planning every enabled tracker on every announce
    * breaks the bootstrap state machine when the configured list is much larger
    * than the per-announce cap (e.g. 1242 trackers with Cloudflare's 40-cap):
@@ -1072,11 +1099,13 @@ export class Tracker {
    * The cursor is persisted on the torrent record (`upstreamCursor`), so the
    * window keeps advancing across announces.
    */
-  async _collectUpstreamPlan(torrent, { limit = Number.POSITIVE_INFINITY } = {}) {
-    const trackers = await this._store.getTrackers();
+  async _collectUpstreamPlan(torrent, { limit = Number.POSITIVE_INFINITY, now = Date.now(), trackers = null } = {}) {
+    const all = trackers || await this._store.getTrackers();
     const enabled = [];
-    for (const [url, cfg] of trackers) {
-      if (cfg && cfg.enabled) enabled.push(url);
+    for (const [url, cfg] of all) {
+      if (!cfg || !cfg.enabled) continue;
+      if (!isTrackerAvailable(cfg, now)) continue;
+      enabled.push(url);
     }
     if (enabled.length === 0) return { plan: [], enabledCount: 0, cursor: 0 };
 
@@ -1147,8 +1176,113 @@ export class Tracker {
     return { results, pendingUrls };
   }
 
-  /* Simple Set<ip:port> de-duplication; local peers keep priority. */
-  _mergePeers(localPeers, extPeers, numwant) {
+  /*
+   * Persist one batch's outcomes into the tracker health records.
+   *
+   * One read + one batched write for the whole batch (KV-friendly). Failures
+   * escalate through the rules in src/tracker-health.js:
+   *   5 failures / 1h  -> temporarily unavailable (12h)
+   *   3 temp marks /7d -> long-term unavailable (30d)
+   *   3 long marks/180d-> stopped service (disabled, deleted after 180d)
+   */
+  async _recordUpstreamHealth(results, now = Date.now()) {
+    const trackers = await this._store.getTrackers({ writeEmptyMarker: false });
+    const updates = new Map();
+    const transitions = [];
+
+    for (const result of results) {
+      const url = result && result.url;
+      if (!url) continue;
+      const cfg = trackers.get(url);
+      if (!cfg) continue;
+
+      const outcome = classifyResult(result);
+      if (outcome === 'neutral') continue;
+
+      const outcome2 = recordOutcome(cfg.health, outcome, now, {
+        error: result.error,
+        kind: result.kind
+      });
+      if (!outcome2.changed) continue;
+
+      const next = { ...cfg, health: outcome2.health };
+      /*
+       * "Stopped service" also disables the tracker immediately (rule 3) and
+       * schedules its deletion; maintainHealth() performs the deletion.
+       */
+      if (outcome2.health.state === HEALTH_STATE.STOPPED) {
+        next.enabled = false;
+      }
+      updates.set(url, next);
+      if (outcome2.transition) {
+        transitions.push({ url, transition: outcome2.transition, state: outcome2.health.state });
+      }
+    }
+
+    if (updates.size > 0) {
+      await this._store.putTrackers(updates);
+    }
+    if (transitions.length > 0) {
+      this._upstreamStats.lastTransition = transitions[transitions.length - 1];
+      this._upstreamStats.transitions = (this._upstreamStats.transitions || 0) + transitions.length;
+      for (const t of transitions) {
+        console.warn(`[tracker] upstream ${t.state}: ${t.url}`);
+      }
+    }
+    return transitions;
+  }
+
+  /*
+   * Availability maintenance: expire cooldowns and delete stopped trackers
+   * whose 180-day grace period is over. Called lazily from requests.
+   */
+  async maintainUpstreamHealth(now = Date.now()) {
+    const trackers = await this._store.getTrackers({ writeEmptyMarker: false });
+    const { updates, deleted, expired } = maintainHealth(trackers, now);
+
+    if (updates.size > 0) await this._store.putTrackers(updates);
+    if (deleted.length > 0) {
+      if (typeof this._store.deleteTrackers === 'function') await this._store.deleteTrackers(deleted);
+      else for (const url of deleted) await this._store.deleteTracker(url);
+      console.warn(`[tracker] removed ${deleted.length} tracker(s) after 180-day grace period`);
+    }
+    return { updated: [...updates.keys()], deleted, expired };
+  }
+
+  /* Health summary for the dashboard. */
+  async getUpstreamHealth({ includeStopped = true } = {}) {
+    const trackers = await this._store.getTrackers({ writeEmptyMarker: false });
+    const now = Date.now();
+    const items = [];
+    for (const [url, cfg] of trackers) {
+      if (!includeStopped && cfg.health && cfg.health.state === HEALTH_STATE.STOPPED) continue;
+      const info = describeHealth(cfg, now);
+      items.push({
+        url,
+        enabled: !!cfg.enabled,
+        state: info.state,
+        label: info.label,
+        available: info.available,
+        note: info.note || '',
+        unavailableUntil: info.unavailableUntil || 0,
+        deleteAfter: info.deleteAfter || 0,
+        failureCount1h: (cfg.health && cfg.health.failureTimes ? cfg.health.failureTimes.length : 0),
+        tempMarks7d: (cfg.health && cfg.health.tempMarks ? cfg.health.tempMarks.length : 0),
+        longtermMarks180d: (cfg.health && cfg.health.longtermMarks ? cfg.health.longtermMarks.length : 0),
+        lastError: (cfg.health && cfg.health.lastError) || null,
+        lastErrorKind: (cfg.health && cfg.health.lastErrorKind) || null,
+        lastFailureAt: (cfg.health && cfg.health.lastFailureAt) || 0,
+        lastSuccessAt: (cfg.health && cfg.health.lastSuccessAt) || 0
+      });
+    }
+    const byState = items.reduce((acc, it) => {
+      acc[it.state] = (acc[it.state] || 0) + 1;
+      return acc;
+    }, {});
+    return { ok: true, count: items.length, byState, trackers: items };
+  }
+
+  /* Simple Set<ip:port> de-duplication; local peers keep priority. */  _mergePeers(localPeers, extPeers, numwant) {
     const seen = new Set();
     const out = [];
     const push = (p, peerId) => {

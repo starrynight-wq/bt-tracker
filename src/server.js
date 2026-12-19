@@ -112,6 +112,8 @@ const server = createServer(async (req, res) => {
       /* Request-driven tracker-list subscription refresh (no cron in Workers). */
       if (path === '/announce') {
         tracker.maybeSyncTrackers().catch(() => {});
+        /* Lazy availability maintenance: expire cooldowns / delete stopped trackers. */
+        tracker.maintainUpstreamHealth().catch(() => {});
       }
       // Build a Request-like object for tracker.handleRequest
       const fakeReq = { url: url.toString() };
@@ -313,6 +315,18 @@ const server = createServer(async (req, res) => {
       }
       const r = await tracker.probeUpstreams({ limit: query.limit });
       send(r.ok ? 200 : 400, JSON.stringify(r), 'application/json');
+      return;
+    }
+
+    // upstream availability state (health rules) + manual maintenance
+    if (path === '/admin/upstreams/health') {
+      if (method === 'GET') {
+        send(200, JSON.stringify(await tracker.getUpstreamHealth()), 'application/json');
+      } else if (method === 'POST') {
+        send(200, JSON.stringify(await tracker.maintainUpstreamHealth()), 'application/json');
+      } else {
+        send(405, JSON.stringify({ ok: false, error: 'method not allowed' }), 'application/json');
+      }
       return;
     }
 

@@ -13,6 +13,7 @@
 | 📅 **今日 Tracker 使用情况** | 面板自动刷新，只显示当天成功使用过的外部 tracker（含最后使用时间），并提供全部 tracker 的使用状态徽标 |
 | 📥 **Tracker List URL 批量导入** | 支持从纯文本 Tracker List URL（每行一个 tracker，如 ngosang/trackerslist 的 `trackers_best.txt`）一次性获取并导入；也可手动粘贴多行 URL |
 | 🔄 **Tracker List 自动更新（订阅）** | 配置 Tracker List URL 与更新间隔（默认 24 小时），系统到期自动拉取并合并/替换列表，无需手动导入；面板提供「立即更新」 |
+| 🩺 **上游可用性自动判定** | 按失败次数自动降级/禁用失效上游：1 小时内 5 次无合规响应 → 12 小时不请求；7 天内 3 次 → 30 天不请求；180 天内 3 次 → 停止服务并禁用，180 天后删除 |
 | 📋 **Tracker List 导出** | 一键复制已启用 tracker 列表，或导出 `trackers.json` / `trackers.txt` |
 | 🔐 **Dashboard 密码鉴权** | 配置密码后，`/dashboard` 与全部 `/admin/*` 接口使用 HTTP Basic Auth 保护；`/announce`、`/scrape`、`/stats` 保持公开 |
 | 🔔 **用量提醒 (Alerts)** | 可为 `peers` / `torrents` / `announces` / `scrapes` 设定阈值，超过时通过 Webhook 或日志通知 |
@@ -40,6 +41,7 @@ bt-tracker/
 │   │   └── cloudflare.js   # Cloudflare adapter（单次 ≤40 上游、≤6 连接、跳过 udp）
 │   ├── tracker-list.js     # 纯文本 Tracker List URL 抓取与解析（批量导入用）
 │   ├── tracker-list-sync.js # Tracker List 订阅：到期判断、自动合并/替换、请求驱动刷新
+│   ├── tracker-health.js    # 上游可用性状态机（暂时/长期不可用、停止服务、删除）
 │   ├── server.js           # Node.js HTTP 服务器入口（Replit）
 │   ├── worker.js           # Cloudflare Workers 入口（CLI / Git 部署）
 │   ├── auth.js             # Dashboard/Admin HTTP Basic 鉴权（Workers 与 Node 共用）
@@ -549,9 +551,35 @@ Node/Replit 部署同样按需触发，行为一致；也可用 `POST /admin/tra
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | `GET` | `/admin/upstreams/probe` | 对最多 5 个启用上游发起一次 probe announce，返回每个上游的真实响应 |
+| `GET` | `/admin/upstreams/health` | 查看所有上游的健康状态与判定计数 |
+| `POST` | `/admin/upstreams/health` | 手动执行一次维护（清理过期冷却、删除已到期 tracker） |
 
 `/stats` 新增 `upstream` 计数（`queried`/`succeeded`/`failed`/`peersReceived`/`peersMerged`/`lastError`/`lastUrls`），用于区分两种故障：
 `queried === 0`（没配置上游或未启用）与 `queried > 0 但 peersReceived === 0`（上游可达但对该种子没有 peer）。
+
+#### 上游可用性自动判定
+
+实现于 `src/tracker-health.js`，状态持久化在 tracker 记录的 `health` 字段里（随 tracker 单文档一起读写，不额外占用 KV 额度）。
+
+| 级别 | 触发条件 | 效果 |
+|------|----------|------|
+| 暂时不可用 | 1 小时内连续 **5** 次无合规响应 | 12 小时内不再请求 |
+| 长期不可用 | 7 天内被标记 **3** 次「暂时不可用」 | 30 天内不再请求 |
+| 停止服务 | 180 天内被标记 **3** 次「长期不可用」 | 立即 `enabled=false`，180 天后自动删除 |
+
+判定口径：
+
+- **算失败**：HTTP 4xx/5xx、连接超时、域名无法解析、连接被拒/不可达、返回空 body、返回非法 bencode 或 `peers` 字段格式错误。
+- **不算失败**：
+  - 合法 bencode 但 **peer 为空**（种子没人下载，tracker 是好的）；
+  - 合法 bencode 且带 `failure reason`（如「请稍后再试」「retry after 1800 seconds」）——tracker 活着，只是要求延迟；
+  - 因预算耗尽/未轮到而 **没有真正发起** 的请求（pending）。
+
+其他行为：
+- **无需定时任务**：维护逻辑挂在任意一次 `/announce` 请求上（`maintainUpstreamHealth`），到期冷却会被清理、到期的 stopped tracker 会被删除。
+- 处于不可用状态的上游**完全不会进入本轮查询计划**，不再浪费 announce 预算与 Cloudflare 子请求额度。
+- 冷却到期后自动恢复为 `ok` 并在下次 announce 重试；升级计数（7 天/180 天窗口）独立按时间窗口老化。
+- 面板「🩺 上游可用性」区块显示每个异常上游的状态、`1h 失败 / 7d 标记 / 180d 标记` 计数、恢复/删除时间与最近错误类型。
 
 #### 提醒规则字段
 
@@ -618,6 +646,7 @@ curl -X POST http://你的-tracker/admin/import -H 'Content-Type: application/js
 - **外部 tracker 管理**：添加、启用/禁用、删除上游 tracker
 - **批量导入**：点击「📥 批量导入」，可从 Tracker List URL（纯文本，每行一个 tracker，例如 ngosang 的 `trackers_best.txt`）直接获取并导入；也可手动粘贴多行 URL（支持 `URL | 备注`）
 - **自动更新 Tracker 列表**：在「🔄 自动更新 Tracker 列表」中填写 Tracker List URL、更新间隔与合并/替换方式，勾选启用后由系统按时自动更新；可点「立即更新」手动触发
+- **上游可用性**：在「🩺 上游可用性」中查看被自动降级/禁用的上游、失败计数与恢复时间
 - **导出 / 复制 Tracker List**：点击「📋 导出 / 复制 Tracker List」，查看/复制已启用 URL 列表，或下载 `trackers.json`
 - **用量提醒**：添加/编辑/删除提醒规则，查看最后触发时间
 - **种子列表**：查看所有已记录种子的 info hash、peer 数、完成数、时间
