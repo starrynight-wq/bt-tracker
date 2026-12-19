@@ -87,6 +87,11 @@ export class Store {
     }
   }
   async deleteTracker(url) { throw new Error('not implemented'); }
+  /* Batch delete (used by subscription "replace" mode). */
+  async deleteTrackers(urls) {
+    if (!Array.isArray(urls) || urls.length === 0) return;
+    for (const url of urls) await this.deleteTracker(url);
+  }
   async touchTracker(url) { return undefined; }
   /* Mark several trackers as just used (dashboard usage stats). */
   async touchTrackers(urls) {
@@ -94,6 +99,24 @@ export class Store {
     await Promise.allSettled(urls.map((url) => this.touchTracker(url)));
   }
   async close() { return undefined; }
+
+  /*
+   * Tracker-list subscription state (auto-updating tracker list).
+   * Kept as its own document so a periodic refresh does not rewrite the whole
+   * tracker document just to read/write subscription metadata.
+   * Backends override the two primitives below.
+   */
+  async getSyncState() {
+    const raw = await this._readSyncDocument();
+    if (!raw) return null;
+    try { return JSON.parse(raw); } catch { return null; }
+  }
+  async putSyncState(state) {
+    await this._writeSyncDocument(JSON.stringify(state));
+    return state;
+  }
+  async _readSyncDocument() { return null; }
+  async _writeSyncDocument() { return undefined; }
 
   /* Usage alerts (optional) */
   async getAlerts() { return new Map(); }
@@ -111,6 +134,7 @@ export class MemoryStore extends Store {
     this._torrents = new Map();
     this._trackers = new Map();
     this._alerts = new Map();
+    this._syncState = null;
   }
 
   async getTorrents() {
@@ -142,6 +166,9 @@ export class MemoryStore extends Store {
   async deleteAlert(id) {
     this._alerts.delete(id);
   }
+
+  async _readSyncDocument() { return this._syncState; }
+  async _writeSyncDocument(raw) { this._syncState = raw; }
 }
 
 /* ------------------------------------------------------------------ */
@@ -165,6 +192,7 @@ export class KvStore extends Store {
      * on the first read (see _readTrackers); old keys are left in place.
      */
     this._trackersKey = prefix + '__trackers__';
+    this._syncKey = prefix + '__sync__';
     /*
      * In-memory fallback used when the legacy->single-document migration cannot
      * be persisted (e.g. Cloudflare free-plan daily write quota is exhausted).
@@ -312,6 +340,15 @@ export class KvStore extends Store {
     if (!map.delete(url)) return;
     await this._writeTrackers(map);
   }
+  async deleteTrackers(urls) {
+    if (!this._trackersNS || !Array.isArray(urls) || urls.length === 0) return;
+    const { map } = await this._readTrackers();
+    let changed = false;
+    for (const url of urls) {
+      if (map.delete(url)) changed = true;
+    }
+    if (changed) await this._writeTrackers(map);
+  }
   async touchTracker(url) {
     if (!this._trackersNS) return;
     const { map } = await this._readTrackers();
@@ -352,6 +389,17 @@ export class KvStore extends Store {
   async deleteAlert(id) {
     if (!this._alertsNS) return;
     await this._alertsNS.delete(this._k(id));
+  }
+
+  /* Subscription state: one dedicated KV key (1 read / 1 write per refresh). */
+  async _readSyncDocument() {
+    if (!this._trackersNS) return null;
+    const raw = await this._trackersNS.get(this._syncKey);
+    return raw === undefined ? null : raw;
+  }
+  async _writeSyncDocument(raw) {
+    if (!this._trackersNS) return;
+    await this._trackersNS.put(this._syncKey, raw);
   }
 }
 

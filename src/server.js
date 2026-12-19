@@ -109,6 +109,10 @@ const server = createServer(async (req, res) => {
 
     // tracker announce/scrape/stats (public)
     if (path === '/announce' || path === '/scrape' || path === '/stats') {
+      /* Request-driven tracker-list subscription refresh (no cron in Workers). */
+      if (path === '/announce') {
+        tracker.maybeSyncTrackers().catch(() => {});
+      }
       // Build a Request-like object for tracker.handleRequest
       const fakeReq = { url: url.toString() };
       const response = await tracker.handleRequest(fakeReq, {
@@ -202,6 +206,35 @@ const server = createServer(async (req, res) => {
       return;
     }
 
+    /*
+     * Subscription routes MUST come before the /admin/trackers/<url> wildcard,
+     * otherwise "sync" is treated as a tracker URL.
+     */
+    if (path === '/admin/trackers/sync') {
+      if (method === 'GET') {
+        send(200, JSON.stringify(await tracker.getSyncConfig()), 'application/json');
+      } else if (method === 'POST' || method === 'PATCH') {
+        const d = body ? JSON.parse(body || '{}') : {};
+        const r = await tracker.setSyncConfig(d);
+        send(r.ok ? 200 : 400, JSON.stringify(r), 'application/json');
+      } else if (method === 'DELETE') {
+        const r = await tracker.setSyncConfig({ enabled: false, urls: [] });
+        send(r.ok ? 200 : 400, JSON.stringify(r), 'application/json');
+      } else {
+        send(405, JSON.stringify({ ok: false, error: 'method not allowed' }), 'application/json');
+      }
+      return;
+    }
+    if (path === '/admin/trackers/sync/refresh') {
+      if (method !== 'POST') {
+        send(405, JSON.stringify({ ok: false, error: 'method not allowed' }), 'application/json');
+        return;
+      }
+      const r = await tracker.refreshSyncNow();
+      send(r.ok ? 200 : 400, JSON.stringify(r), 'application/json');
+      return;
+    }
+
     const m = path.match(/^\/admin\/trackers\/(.+)$/);
     if (m) {
       const url2 = decodeURIComponent(m[1]);
@@ -268,6 +301,17 @@ const server = createServer(async (req, res) => {
     if (path === '/admin/tracker-links') {
       const includeDisabled = query.enabled === 'all';
       const r = await tracker.getTrackerLinks({ includeDisabled, date: query.date || null });
+      send(r.ok ? 200 : 400, JSON.stringify(r), 'application/json');
+      return;
+    }
+
+    // live upstream connectivity probe (diagnostics)
+    if (path === '/admin/upstreams/probe') {
+      if (method !== 'GET') {
+        send(405, JSON.stringify({ ok: false, error: 'method not allowed' }), 'application/json');
+        return;
+      }
+      const r = await tracker.probeUpstreams({ limit: query.limit });
       send(r.ok ? 200 : 400, JSON.stringify(r), 'application/json');
       return;
     }

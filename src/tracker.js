@@ -53,6 +53,15 @@ import { encode, encodeStr } from './bencode.js';
 import { serializeTorrent, deserializeTorrent } from './store.js';
 import { parseRawQuery } from './http-query.js';
 import {
+  normalizeSyncConfig,
+  emptySyncState,
+  maybeRefresh as maybeRefreshSync,
+  runSyncRefresh,
+  isRefreshDue,
+  SYNC_MODE_MERGE,
+  SYNC_MODE_REPLACE
+} from './tracker-list-sync.js';
+import {
   fetchTrackerLists,
   parseTrackerListText,
   MAX_TRACKER_LIST_SOURCES,
@@ -231,6 +240,23 @@ export class Tracker {
     this._trackerId = trackerId;
     this._budgetMs = Math.min(Math.max(Number(budgetMs) || DEFAULT_BUDGET_MS, MIN_BUDGET_MS), MAX_BUDGET_MS);
     this._stats = { announces: 0, scrapes: 0, errors: 0, startedAt: Date.now() };
+    /*
+     * Upstream forwarding counters. These distinguish the two very different
+     * failure modes people hit:
+     *   queried === 0            -> no upstream configured / no adapter
+     *   queried > 0, peers === 0 -> upstreams answered but returned no peers
+     */
+    this._upstreamStats = {
+      announcesWithUpstreams: 0,
+      queried: 0,
+      succeeded: 0,
+      failed: 0,
+      peersReceived: 0,
+      peersMerged: 0,
+      lastError: null,
+      lastAt: 0,
+      lastUrls: []
+    };
   }
 
   /* ----------------------- public API ----------------------- */
@@ -365,12 +391,31 @@ export class Tracker {
         extComplete += Number(r.complete) || 0;
         extIncomplete += Number(r.incomplete) || 0;
       }
+
+      /*
+       * Record upstream forwarding activity so /stats can prove whether this
+       * instance is actually querying upstream trackers or only serving peers
+       * it learned locally.
+       */
+      if (plannedUrls.length > 0) {
+        const up = this._upstreamStats;
+        up.announcesWithUpstreams++;
+        up.queried += plannedUrls.length;
+        up.succeeded += usedUrls.length;
+        up.failed += Math.max(0, plannedUrls.length - usedUrls.length);
+        up.peersReceived += extPeers.length;
+        up.lastAt = now;
+        up.lastUrls = plannedUrls.slice(0, 5);
+        const firstError = batch.results.find((r) => r && r.ok !== true && r.error);
+        if (firstError) up.lastError = `${firstError.url}: ${firstError.error}`;
+      }
       if (usedUrls.length > 0) {
         try { await this._store.touchTrackers(usedUrls); } catch (e) { console.error('[tracker] touchTrackers failed', e); }
       }
 
       // simple Set<ip:port> de-duplication (cheap for the Workers CPU budget)
       const merged = this._mergePeers(peers, extPeers, numwant);
+      this._upstreamStats.peersMerged += Math.max(0, merged.length - peers.length);
 
       // compute counts
       let complete = 0, incomplete = 0;
@@ -465,6 +510,8 @@ export class Tracker {
       trackerId: this._trackerId,
       interval: this._interval,
       stats: this._stats,
+      upstream: this._upstreamStats,
+      upstreamEnabled: !!this._adapter,
       torrents: t.size,
       peers, complete, incomplete,
       trackers: tr.size,
@@ -648,6 +695,136 @@ export class Tracker {
       urls,
       text: urls.length ? urls.join('\n') + '\n' : ''
     };
+  }
+
+  /* ----------------------- admin: auto-updating tracker list ----------------------- */
+
+  /*
+   * Subscription state for the auto-updating tracker list.
+   * Returns the config plus the result of the last refresh.
+   */
+  async getSyncConfig() {
+    const state = (await this._store.getSyncState()) || emptySyncState();
+    return {
+      ok: true,
+      enabled: !!state.config.enabled,
+      urls: state.config.urls || [],
+      intervalHours: state.config.intervalHours,
+      mode: state.config.mode || SYNC_MODE_MERGE,
+      nextRefreshAt: state.nextRefreshAt || 0,
+      lastRefreshAt: state.lastRefreshAt || 0,
+      lastResult: state.lastResult || null,
+      managedCount: Array.isArray(state.managedUrls) ? state.managedUrls.length : 0,
+      due: isRefreshDue(state)
+    };
+  }
+
+  /*
+   * Update the subscription config.
+   * body: { enabled?, urls? | url?, intervalHours?, mode? ("merge" | "replace") }
+   * Setting enabled=true schedules an immediate refresh on the next request.
+   */
+  async setSyncConfig(input = {}) {
+    const prev = (await this._store.getSyncState()) || emptySyncState();
+    const merged = {
+      enabled: input.enabled !== undefined ? !!input.enabled : prev.config.requested !== false,
+      urls: input.urls !== undefined
+        ? input.urls
+        : (input.url !== undefined ? [input.url] : prev.config.urls),
+      intervalHours: input.intervalHours !== undefined ? input.intervalHours : prev.config.intervalHours,
+      mode: input.mode !== undefined ? input.mode : prev.config.mode
+    };
+    const config = normalizeSyncConfig(merged);
+    if (config.requested && config.urls.length === 0) {
+      return { ok: false, error: 'enabled subscription requires at least one http(s) tracker-list URL' };
+    }
+    const schedulesRefresh = input.enabled === true || input.urls !== undefined || input.url !== undefined;
+    const next = {
+      ...prev,
+      config,
+      // A config change should take effect on the next request instead of
+      // waiting for the previous 24h window to elapse.
+      nextRefreshAt: schedulesRefresh ? 0 : (prev.nextRefreshAt || 0)
+    };
+    await this._store.putSyncState(next);
+    return { ok: true, ...(await this.getSyncConfig()) };
+  }
+
+  /* Force an immediate refresh (dashboard "立即更新" button). */
+  async refreshSyncNow() {
+    const state = (await this._store.getSyncState()) || emptySyncState();
+    if (!state.config.enabled || state.config.urls.length === 0) {
+      return { ok: false, error: 'subscription is not enabled' };
+    }
+    const result = await runSyncRefresh({ tracker: this, store: this._store });
+    return { ok: true, result, config: await this.getSyncConfig() };
+  }
+
+  /*
+   * Live upstream connectivity probe.
+   *
+   * Announces a synthetic (all-zero) info_hash to up to `limit` enabled
+   * upstreams and reports what each one actually answered. This is the fastest
+   * way to tell "upstreams are unreachable from this deployment" apart from
+   * "upstreams answer but have no peers for this torrent".
+   *
+   * Uses the same adapter (budget, timeouts, udp skip) as real announce traffic.
+   */
+  async probeUpstreams({ limit = 5, infoHash = null } = {}) {
+    if (!this._adapter) return { ok: false, error: 'no upstream adapter configured' };
+    const trackers = await this._store.getTrackers();
+    const enabled = [...trackers.entries()].filter(([, cfg]) => cfg && cfg.enabled).map(([url]) => url);
+    if (enabled.length === 0) return { ok: true, configured: 0, probed: [], note: 'no enabled upstream trackers' };
+
+    const max = Math.min(Math.max(Number(limit) || 5, 1), 20);
+    const targets = enabled.slice(0, max);
+    // 20 zero bytes: a valid-length info_hash that no real torrent uses.
+    const zeroHash = infoHash || '\x00'.repeat(20);
+
+    const batch = await this._runAggregation('probe', {
+      info_hash: zeroHash,
+      peer_id: '-BT0000-probe0000000'.slice(0, 20),
+      port: 6881,
+      uploaded: 0,
+      downloaded: 0,
+      left: 0,
+      event: 'started',
+      compact: 1,
+      numwant: 20
+    }, targets, this._budgetMs);
+
+    const byUrl = new Map(batch.results.map((r) => [r.url, r]));
+    const probed = targets.map((url) => {
+      const r = byUrl.get(url);
+      if (!r) return { url, ok: false, error: 'no response within budget' };
+      return {
+        url,
+        ok: r.ok === true,
+        error: r.ok === true ? undefined : r.error,
+        peers: Array.isArray(r.peers) ? r.peers.length : 0,
+        complete: r.complete,
+        incomplete: r.incomplete,
+        timeoutMs: r.timeoutMs
+      };
+    });
+
+    return {
+      ok: true,
+      configured: enabled.length,
+      probedCount: probed.length,
+      reachable: probed.filter((p) => p.ok).length,
+      withPeers: probed.filter((p) => p.ok && p.peers > 0).length,
+      probed
+    };
+  }
+
+  /*
+   * Lazily refresh the subscription when due. Called on announce (cheap: one
+   * state read unless a refresh is actually due). Cloudflare has no cron on the
+   * free plan, so request-driven refresh is what makes "每天自动更新" work there.
+   */
+  async maybeSyncTrackers(options = {}) {
+    return maybeRefreshSync({ store: this._store, tracker: this, ...options });
   }
   async removeTracker(url) {
     await this._store.deleteTracker(url);

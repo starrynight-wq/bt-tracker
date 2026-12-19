@@ -73,6 +73,14 @@ export default {
 
     // tracker endpoints (public: BitTorrent clients must not need the password)
     if (path === '/announce' || path === '/scrape' || path === '/stats') {
+      /*
+       * Tracker-list subscription: Cloudflare free plan has no cron, so refresh
+       * lazily from incoming requests. This is a single KV read unless the
+       * subscription is actually due.
+       */
+      if (path === '/announce') {
+        tracker.maybeSyncTrackers().catch(() => {});
+      }
       return tracker.handleRequest(request, {
         budgetMs,
         /*
@@ -165,6 +173,33 @@ async function adminHandler(request, tracker, url) {
       });
     }
 
+    /*
+     * Subscription + probe routes MUST come before the /admin/trackers/<url>
+     * wildcard below, otherwise "sync" / "probe" are treated as tracker URLs.
+     */
+    if (path === '/admin/trackers/sync') {
+      if (method === 'GET') return json(await tracker.getSyncConfig());
+      if (method === 'POST' || method === 'PATCH') {
+        const r = await tracker.setSyncConfig(body || {});
+        return json(r, r.ok ? 200 : 400);
+      }
+      if (method === 'DELETE') {
+        const r = await tracker.setSyncConfig({ enabled: false, urls: [] });
+        return json(r, r.ok ? 200 : 400);
+      }
+      return json({ ok: false, error: 'method not allowed' }, 405);
+    }
+    if (path === '/admin/trackers/sync/refresh') {
+      if (method !== 'POST') return json({ ok: false, error: 'method not allowed' }, 405);
+      const r = await tracker.refreshSyncNow();
+      return json(r, r.ok ? 200 : 400);
+    }
+    if (path === '/admin/upstreams/probe') {
+      if (method !== 'GET') return json({ ok: false, error: 'method not allowed' }, 405);
+      const r = await tracker.probeUpstreams({ limit: query.limit });
+      return json(r, r.ok ? 200 : 400);
+    }
+
     const m = path.match(/^\/admin\/trackers\/(.+)$/);
     if (m) {
       const targetUrl = decodeURIComponent(m[1]);
@@ -202,6 +237,7 @@ async function adminHandler(request, tracker, url) {
       const r = await tracker.getTrackerLinks({ includeDisabled, date: query.date || null });
       return json(r, r.ok ? 200 : 400);
     }
+
     return json({ ok: false, error: 'not found' }, 404);
   } catch (e) {
     console.error('[tracker] admin error', e);

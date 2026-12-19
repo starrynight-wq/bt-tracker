@@ -13,14 +13,16 @@ import path from 'node:path';
 import { Store } from './store.js';
 
 export class FileStore extends Store {
-  constructor({ torrentsPath, trackersPath, alertsPath } = {}) {
+  constructor({ torrentsPath, trackersPath, alertsPath, syncPath } = {}) {
     super();
     this._torrentsPath = torrentsPath || path.join(process.cwd(), 'data', 'torrents.json');
     this._trackersPath = trackersPath || path.join(process.cwd(), 'data', 'trackers.json');
     this._alertsPath = alertsPath || path.join(process.cwd(), 'data', 'alerts.json');
+    this._syncPath = syncPath || path.join(process.cwd(), 'data', 'sync.json');
     this._torrents = new Map();
     this._trackers = new Map();
     this._alerts = new Map();
+    this._syncState = null;
     this._dirty = false;
     this._flushTimer = null;
   }
@@ -78,6 +80,14 @@ export class FileStore extends Store {
         }
       } catch (e) { console.error('[tracker] bad alerts file', e); }
     }
+
+    const syncRaw = await this._loadFile(this._syncPath);
+    if (syncRaw) {
+      try {
+        JSON.parse(syncRaw); // validate
+        this._syncState = syncRaw;
+      } catch (e) { console.error('[tracker] bad sync file', e); }
+    }
   }
 
   async getTorrents() {
@@ -131,6 +141,13 @@ export class FileStore extends Store {
     }
   }
 
+  async _readSyncDocument() { return this._syncState; }
+  async _writeSyncDocument(raw) {
+    this._syncState = raw;
+    this._dirty = true;
+    this._scheduleFlush();
+  }
+
   _scheduleFlush() {
     if (this._flushTimer) return;
     this._flushTimer = setTimeout(() => this.flush(), 1000);
@@ -152,6 +169,9 @@ export class FileStore extends Store {
     await fsp.writeFile(this._torrentsPath, JSON.stringify(torrentsObj), 'utf8');
     await fsp.writeFile(this._trackersPath, JSON.stringify(trackersObj), 'utf8');
     await fsp.writeFile(this._alertsPath, JSON.stringify(alertsObj), 'utf8');
+    if (this._syncState !== null) {
+      await fsp.writeFile(this._syncPath, this._syncState, 'utf8');
+    }
   }
 
   async close() {

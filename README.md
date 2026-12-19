@@ -12,6 +12,7 @@
 | 🖥️ **网页管理面板** | `/dashboard` 提供可视化管理：统计卡片、外部 tracker 列表、种子列表、用量提醒 |
 | 📅 **今日 Tracker 使用情况** | 面板自动刷新，只显示当天成功使用过的外部 tracker（含最后使用时间），并提供全部 tracker 的使用状态徽标 |
 | 📥 **Tracker List URL 批量导入** | 支持从纯文本 Tracker List URL（每行一个 tracker，如 ngosang/trackerslist 的 `trackers_best.txt`）一次性获取并导入；也可手动粘贴多行 URL |
+| 🔄 **Tracker List 自动更新（订阅）** | 配置 Tracker List URL 与更新间隔（默认 24 小时），系统到期自动拉取并合并/替换列表，无需手动导入；面板提供「立即更新」 |
 | 📋 **Tracker List 导出** | 一键复制已启用 tracker 列表，或导出 `trackers.json` / `trackers.txt` |
 | 🔐 **Dashboard 密码鉴权** | 配置密码后，`/dashboard` 与全部 `/admin/*` 接口使用 HTTP Basic Auth 保护；`/announce`、`/scrape`、`/stats` 保持公开 |
 | 🔔 **用量提醒 (Alerts)** | 可为 `peers` / `torrents` / `announces` / `scrapes` 设定阈值，超过时通过 Webhook 或日志通知 |
@@ -38,6 +39,7 @@ bt-tracker/
 │   │   ├── node.js         # Node/Replit adapter（受控并发 20-30）
 │   │   └── cloudflare.js   # Cloudflare adapter（单次 ≤40 上游、≤6 连接、跳过 udp）
 │   ├── tracker-list.js     # 纯文本 Tracker List URL 抓取与解析（批量导入用）
+│   ├── tracker-list-sync.js # Tracker List 订阅：到期判断、自动合并/替换、请求驱动刷新
 │   ├── server.js           # Node.js HTTP 服务器入口（Replit）
 │   ├── worker.js           # Cloudflare Workers 入口（CLI / Git 部署）
 │   ├── auth.js             # Dashboard/Admin HTTP Basic 鉴权（Workers 与 Node 共用）
@@ -524,6 +526,33 @@ Tracker List 是纯文本文件，每行一个 tracker announce URL，例如
 - 默认返回 JSON（`Content-Disposition: attachment; filename="trackers.json"`），包含 `url/enabled/note/addedAt/lastUsedAt`；
 - `?format=txt` 返回每行一个 URL 的纯文本（默认仅启用项；`?all=1` 包含禁用项），适合直接复制给客户端。
 
+#### 自动更新 Tracker 列表（订阅）
+
+类似 BitComet 的「每天自动更新 Tracker 服务器列表」：配置订阅源后由系统自动拉取。
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| `GET` | `/admin/trackers/sync` | 查看订阅配置与上次结果 |
+| `POST` | `/admin/trackers/sync` | 保存配置 `{enabled, urls?|url?, intervalHours?, mode?}` |
+| `DELETE` | `/admin/trackers/sync` | 关闭订阅（保留已导入的 tracker） |
+| `POST` | `/admin/trackers/sync/refresh` | 立即更新（面板「立即更新」按钮） |
+
+- `intervalHours` 默认 24，范围 1–720；
+- `mode`：`merge`（合并到现有列表，默认）或 `replace`（移除上次订阅带入、但新列表里已消失的 tracker；**手动添加的 tracker 永不被自动删除**）；
+- 保存配置后 `nextRefreshAt` 置为 0，下一次请求即触发首次拉取。
+
+**Cloudflare 免费版没有 Cron**，因此刷新是**请求驱动**的：每次 `/announce` 会调用一次惰性检查（正常情况下只是一次 KV 读取，未到期立即返回），到期才真正抓取列表。刷新过程复用批量导入的校验与单文档写入，一次刷新约 1 次读 + 1 次写。
+Node/Replit 部署同样按需触发，行为一致；也可用 `POST /admin/trackers/sync/refresh` 或面板按钮手动触发。
+
+#### 上游转发诊断
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| `GET` | `/admin/upstreams/probe` | 对最多 5 个启用上游发起一次 probe announce，返回每个上游的真实响应 |
+
+`/stats` 新增 `upstream` 计数（`queried`/`succeeded`/`failed`/`peersReceived`/`peersMerged`/`lastError`/`lastUrls`），用于区分两种故障：
+`queried === 0`（没配置上游或未启用）与 `queried > 0 但 peersReceived === 0`（上游可达但对该种子没有 peer）。
+
 #### 提醒规则字段
 
 | 字段 | 类型 | 说明 |
@@ -588,6 +617,7 @@ curl -X POST http://你的-tracker/admin/import -H 'Content-Type: application/js
 - **统计卡片**：种子数、Peer 数、上报次数、抓取次数、外部 tracker 数、运行时间
 - **外部 tracker 管理**：添加、启用/禁用、删除上游 tracker
 - **批量导入**：点击「📥 批量导入」，可从 Tracker List URL（纯文本，每行一个 tracker，例如 ngosang 的 `trackers_best.txt`）直接获取并导入；也可手动粘贴多行 URL（支持 `URL | 备注`）
+- **自动更新 Tracker 列表**：在「🔄 自动更新 Tracker 列表」中填写 Tracker List URL、更新间隔与合并/替换方式，勾选启用后由系统按时自动更新；可点「立即更新」手动触发
 - **导出 / 复制 Tracker List**：点击「📋 导出 / 复制 Tracker List」，查看/复制已启用 URL 列表，或下载 `trackers.json`
 - **用量提醒**：添加/编辑/删除提醒规则，查看最后触发时间
 - **种子列表**：查看所有已记录种子的 info hash、peer 数、完成数、时间
