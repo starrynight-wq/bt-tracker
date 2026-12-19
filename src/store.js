@@ -214,6 +214,7 @@ export class KvStore extends Store {
     /* Short per-isolate cache so dashboard polling does not re-read on every tab. */
     this._torrentsCacheTtlMs = 2000;
     this._torrentsCache = null; // { map: Map, until: number }
+    this._indexedHashes = null; // Set<string>, cached torrent-index contents
     /*
      * In-memory fallback used when the legacy->single-document migration cannot
      * be persisted (e.g. Cloudflare free-plan daily write quota is exhausted).
@@ -320,16 +321,28 @@ export class KvStore extends Store {
     if (index.includes(infoHash)) return;
     index.push(infoHash);
     await this._writeJsonDocument(this._torrentsNS, this._torrentsKey, index);
+    if (this._indexedHashes) this._indexedHashes.add(infoHash);
   }
 
   async putTorrent(infoHash, torrent) {
     if (!this._torrentsNS) return;
     /* Isolated write: never touches other torrents. */
     await this._torrentsNS.put(this._k(infoHash), JSON.stringify(torrent));
-    /* Register the hash in the index only for new torrents. */
+    /*
+     * Register the hash in the index, but only when it is not already there.
+     * The known-hash set is cached per isolate so a steady announce stream does
+     * not pay an extra KV read + write on every request; it is refreshed from
+     * the index whenever the cache is cold.
+     */
     try {
-      const index = await this._readTorrentIndex();
-      if (!index.includes(infoHash)) await this._addToTorrentIndex(infoHash);
+      if (!this._indexedHashes) {
+        this._indexedHashes = new Set(await this._readTorrentIndex());
+      }
+      if (!this._indexedHashes.has(infoHash)) {
+        const index = [...this._indexedHashes, infoHash];
+        await this._writeJsonDocument(this._torrentsNS, this._torrentsKey, index);
+        this._indexedHashes.add(infoHash);
+      }
     } catch (e) {
       console.error('[tracker] torrent index update failed', e && (e.message || e));
     }
