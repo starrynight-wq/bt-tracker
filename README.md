@@ -616,6 +616,33 @@ curl -X POST http://你的-tracker/admin/import -H 'Content-Type: application/js
 
 ## 🔧 原理说明
 
+### info_hash / peer_id 的二进制处理（关键修复）
+
+BitTorrent 的 `info_hash` 和 `peer_id` 是 **20 个原始字节**，客户端按字节做百分号编码。此前代码用 `new URL(...).searchParams` 解析查询串，它会按 UTF-8 解码：
+
+```
+info_hash=%01%23%45%67%89%AB%CD%EF...   (20 字节)
+  -> searchParams 得到的是 20 个字符，但所有 >=0x80 的字节都变成了 U+FFFD
+  -> 该哈希被当作 torrent key 存储，并转发给上游 tracker
+```
+
+后果：同一个种子的哈希身份被破坏、上游 tracker 收到无效 info_hash、客户端永远拿不到 peer（只有 DHT 能用）。**这正是 BitComet 实测只有 DHT 返回用户的原因。**
+
+现在由 `src/http-query.js` 自行解析查询串，把每个 `%XX` 解成**单字节**并保留为 latin-1 字符（charCode 0–255）：
+
+| 环节 | 处理方式 |
+|------|----------|
+| 接收 announce | `parseRawQuery()` 保留 20 字节原样，再转成 40 字符 hex 作为存储 key |
+| 转发上游 | `buildAnnounceUrl()` 对 `info_hash`/`peer_id` **按字节**百分号编码（不用 `URLSearchParams`） |
+| scrape 响应 | `info_hash` 以 `Uint8Array`（20 字节）bencode 输出，不会被 UTF-8 膨胀 |
+| 非法长度 | 返回 `invalid info_hash`，不创建垃圾 torrent 条目 |
+
+### 客户端 IP 与 peer 有效性
+
+- Cloudflare 部署时客户端真实 IP 只存在于 `CF-Connecting-IP`；Node 部署时依次读取 `CF-Connecting-IP`、`X-Real-IP`、`X-Forwarded-For`、socket 地址（见 `server.js` 的 `clientIpOf`）。
+- 以前缺少该 IP，所有 peer 都被存成 `0.0.0.0`，随后在同一次 announce 里被 `peersToCompact()` 过滤掉 → **响应里的 peer 列表永远为空**。
+- 现在 `isUsablePeerAddress()` 会过滤 `0.0.0.0/8`、`127/8`、私有网段、`169.254/16`、CGNAT、组播/保留地址，只向客户端通告可路由的 IPv4 peer。
+
 ### 外部 tracker 聚合（预算驱动）
 
 当客户端发起 `/announce` 时，Tracker 会：
@@ -730,7 +757,8 @@ Cloudflare 免费版 KV 的日额度约为 **1000 次写入、10 万次读取**�
 ## ⚠️ 注意事项
 
 1. **上游超时/预算**：单次 announce 的上游聚合总预算默认 8 秒（Node/Workers 一致）；单个上游超时 2.5–3 秒，死上游不会阻塞整体响应。Cloudflare 免费版单次最多查询 40 个上游，未查完的会留到下一次 announce。
-2. **Peer TTL**：默认 30 分钟，长时间未 announce 的 peer 会在选择时被过滤。
+2. **Peer TTL**：默认 30 分钟，长时间未 announce 的 peer 会在选择时被过滤。私有网段/回环/`0.0.0.0` 等不可路由地址不会出现在 peer 列表里。
+3. **客户端 IP 来源**：Cloudflare 用 `CF-Connecting-IP`；Node/Replit 用 `CF-Connecting-IP` → `X-Real-IP` → `X-Forwarded-For` → socket 地址。若部署在无法传递真实 IP 的代理后面，peer 之间可能无法互相连接。
 3. **Cloudflare KV 限制**：单个值上限 25 MB，适合中小规模 tracker；上游 tracker 列表与使用时间已合并为单文档存储，免费版下一次批量导入只占 1 次写入（详见「Cloudflare KV 配额优化」）。大规模使用建议自行扩展存储层。
 4. **安全性**：建议设置 `DASHBOARD_PASSWORD`（Node）或 `BT_DASHBOARD_PASSWORD`（Workers/Pages）启用 Dashboard/Admin 的 HTTP Basic Auth；也可继续叠加 Cloudflare Access、Replit 权限或反向代理做更强访问控制。
 5. **IPv6**：当前 compact peer 仅支持 IPv4，IPv6 peer 会被过滤。

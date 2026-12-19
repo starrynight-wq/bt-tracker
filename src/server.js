@@ -49,6 +49,23 @@ async function loadDashboardHtml() {
   }
 }
 
+/*
+ * Resolve the client's real IP.
+ *
+ * Peers must be announced with a routable address; storing 0.0.0.0 means the
+ * peer is dropped from every response. When behind a reverse proxy/tunnel the
+ * socket address is the proxy, so honour the usual forwarding headers first.
+ */
+function clientIpOf(req) {
+  const forwarded = req.headers['cf-connecting-ip']
+    || req.headers['x-real-ip']
+    || (req.headers['x-forwarded-for'] ? String(req.headers['x-forwarded-for']).split(',')[0].trim() : '');
+  if (forwarded) return String(forwarded).trim();
+  const socketIp = req.socket && req.socket.remoteAddress ? req.socket.remoteAddress : '';
+  if (socketIp.startsWith('::ffff:')) return socketIp.slice(7);
+  return socketIp;
+}
+
 const server = createServer(async (req, res) => {
   // Node http server doesn't give a Request object; build a minimal one
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
@@ -94,7 +111,11 @@ const server = createServer(async (req, res) => {
     if (path === '/announce' || path === '/scrape' || path === '/stats') {
       // Build a Request-like object for tracker.handleRequest
       const fakeReq = { url: url.toString() };
-      const response = await tracker.handleRequest(fakeReq, { budgetMs: ANNOUNCE_BUDGET_MS });
+      const response = await tracker.handleRequest(fakeReq, {
+        budgetMs: ANNOUNCE_BUDGET_MS,
+        /* Real client IP (honouring a reverse proxy / tunnel in front). */
+        clientIp: clientIpOf(req)
+      });
       // Keep the body as raw bytes: announce responses are bencoded and may
       // contain arbitrary binary peer data (compact peers), so decoding to a
       // JS string would corrupt it.

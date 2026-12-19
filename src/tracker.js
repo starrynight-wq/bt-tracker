@@ -51,6 +51,7 @@
 
 import { encode, encodeStr } from './bencode.js';
 import { serializeTorrent, deserializeTorrent } from './store.js';
+import { parseRawQuery } from './http-query.js';
 import {
   fetchTrackerLists,
   parseTrackerListText,
@@ -110,23 +111,41 @@ function parseQuery(urlStr) {
 }
 
 function hexInfoHash(raw) {
-  // raw may be Uint8Array (20 bytes) or string (hex or raw)
+  // raw may be Uint8Array (20 bytes) or a latin-1 string of raw bytes
   if (raw instanceof Uint8Array) {
     let s = '';
     for (const b of raw) s += (b < 16 ? '0' : '') + b.toString(16);
     return s;
   }
   if (typeof raw === 'string') {
-    // allow already-hex or raw latin-1
+    // already-hex 40 chars (non-standard but convenient for curl/testing)
     if (/^[0-9a-fA-F]{40}$/.test(raw)) return raw.toLowerCase();
+    /*
+     * parseRawQuery() gives us one char per BYTE (latin-1), so charCodeAt is the
+     * byte value. This is the standard path for real BitTorrent clients.
+     */
     let s = '';
     for (let i = 0; i < raw.length; i++) {
-      const b = raw.charCodeAt(i);
+      const b = raw.charCodeAt(i) & 0xff;
       s += (b < 16 ? '0' : '') + b.toString(16);
     }
     return s;
   }
   return '';
+}
+
+function hexToBytes(hex) {
+  const clean = String(hex).replace(/[^0-9a-fA-F]/g, '');
+  const out = new Uint8Array(Math.floor(clean.length / 2));
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+
+/* latin-1 string (one char per byte) -> raw bytes, for bencode output. */
+function latin1ToBytes(latin1) {
+  const out = new Uint8Array(latin1.length);
+  for (let i = 0; i < latin1.length; i++) out[i] = latin1.charCodeAt(i) & 0xff;
+  return out;
 }
 
 function ipToBytes(ip) {
@@ -141,14 +160,45 @@ function ipToBytes(ip) {
   return null;
 }
 
+/*
+ * A peer address is only useful to a BitTorrent client when it is a routable
+ * IPv4 literal with a real port. Placeholder / invalid addresses must never be
+ * announced: a 0.0.0.0 entry makes clients log connection errors and some
+ * clients reject the whole peer list.
+ */
+function isUsablePeerAddress(ip, port) {
+  const p = Number(port);
+  if (!Number.isInteger(p) || p < 1 || p > 65535) return false;
+  if (typeof ip !== 'string') return false;
+  const parts = ip.split('.');
+  if (parts.length !== 4) return false;
+  const nums = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return false;
+    const n = Number(part);
+    if (n < 0 || n > 255) return false;
+    nums.push(n);
+  }
+  const [a, b] = nums;
+  if (a === 0) return false;                              // 0.0.0.0/8 "this network"
+  if (a === 127) return false;                            // loopback
+  if (a === 10) return false;                             // private
+  if (a === 172 && b >= 16 && b <= 31) return false;      // private
+  if (a === 192 && b === 168) return false;               // private
+  if (a === 169 && b === 254) return false;               // link-local
+  if (a === 100 && b >= 64 && b <= 127) return false;     // CGNAT
+  if (a >= 224) return false;                             // multicast / reserved / 255.x
+  return true;
+}
+
 function peersToCompact(peers) {
   // peers: array of {ip, port}
   const parts = [];
   for (const p of peers) {
+    if (!isUsablePeerAddress(p.ip, p.port)) continue;
     const b = ipToBytes(p.ip);
     if (!b) continue;
     const port = Number(p.port);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) continue;
     const chunk = new Uint8Array(COMPACT_PEER);
     chunk.set(b, 0);
     chunk[4] = (port >> 8) & 0xff;
@@ -188,11 +238,15 @@ export class Tracker {
   async handleRequest(req, options = {}) {
     const url = new URL(req.url);
     const path = url.pathname;
-    const query = {};
-    for (const [k, v] of url.searchParams) query[k] = v;
+    /*
+     * Parse the query string ourselves instead of using url.searchParams:
+     * info_hash/peer_id are 20 raw bytes, and searchParams' UTF-8 decoding
+     * destroys any byte >= 0x80 (see src/http-query.js).
+     */
+    const query = parseRawQuery(req.url);
 
     if (path === '/announce' || path === '/announce/') {
-      return this.announce(query, options);
+      return this.announce(query, options, req);
     }
     if (path === '/scrape' || path === '/scrape/') {
       return this.scrape(query);
@@ -212,7 +266,7 @@ export class Tracker {
    * expected to honour it; a defensive race here guarantees we still answer
    * with a valid bencoded response (possibly empty peers) if it does not.
    */
-  async announce(query, options = {}) {
+  async announce(query, options = {}, req = null) {
     this._stats.announces++;
     try {
       const budgetMs = Math.min(
@@ -221,7 +275,14 @@ export class Tracker {
       );
       const infoHashRaw = query.info_hash;
       const peerId = query.peer_id || '';
-      const ip = query.ip || '';
+      /*
+       * Prefer the real client IP supplied by the platform. The `ip` query
+       * parameter is client-controlled and most clients omit it, so without a
+       * platform-provided address every peer would be stored as 0.0.0.0 and
+       * then filtered out of responses (no usable peers at all).
+       */
+      const clientIp = options.clientIp || query.ip || '';
+      const ip = clientIp;
       const port = Number(query.port);
       const uploaded = Number(query.uploaded) || 0;
       const downloaded = Number(query.downloaded) || 0;
@@ -235,6 +296,7 @@ export class Tracker {
       if (!Number.isFinite(port) || port < 1 || port > 65535) return this._bencodeError('invalid port');
 
       const infoHash = hexInfoHash(infoHashRaw);
+      if (infoHash.length !== 40) return this._bencodeError('invalid info_hash');
 
       // handle stop event: remove peer
       if (event === 'stopped') {
@@ -247,7 +309,7 @@ export class Tracker {
       // upsert peer + read aggregation state in one read (one putTorrent below)
       const peer = {
         peerId,
-        ip: ip || '0.0.0.0',
+        ip: ip || '',
         port,
         uploaded,
         downloaded,
@@ -272,6 +334,11 @@ export class Tracker {
       const plannedUrls = await this._collectUpstreamPlan(torrent);
       let batch = { results: [], pendingUrls: [] };
       if (this._adapter && plannedUrls.length > 0) {
+        /*
+         * info_hash/peer_id are forwarded as the original 20-byte latin-1
+         * strings; the adapter percent-encodes them byte by byte (see
+         * BINARY_PARAMS in adapters/common.js).
+         */
         batch = await this._runAggregation(infoHash, {
           info_hash: infoHashRaw,
           peer_id: peerId,
@@ -279,7 +346,6 @@ export class Tracker {
           event, compact: 1, numwant
         }, plannedUrls, budgetMs);
       }
-
       // collect settled upstream results + mark used trackers
       const extPeers = [];
       const usedUrls = [];
@@ -342,13 +408,19 @@ export class Tracker {
         const ih = hexInfoHash(infoHashRaw);
         const t = await this._store.getTorrents();
         const tor = t.get(ih);
-        infos = [{ info_hash: infoHashRaw, complete: 0, incomplete: 0, downloaded: 0 }];
+        /*
+         * The scrape response must echo the info_hash as the original 20 RAW
+         * BYTES, not as the latin-1 JS string: bencode encodes JS strings as
+         * UTF-8, which would turn every byte >= 0x80 into 2 bytes.
+         */
+        const infoHashBytes = latin1ToBytes(infoHashRaw);
+        infos = [{ info_hash: infoHashBytes, complete: 0, incomplete: 0, downloaded: 0 }];
         if (tor) {
           let c = 0, inc = 0;
           for (const [, p] of Object.entries(tor.peers || {})) {
             if (p.left === 0) c++; else inc++;
           }
-          infos[0] = { info_hash: infoHashRaw, complete: c, incomplete: inc, downloaded: tor.completed };
+          infos[0] = { info_hash: infoHashBytes, complete: c, incomplete: inc, downloaded: tor.completed };
         }
       } else {
         const t = await this._store.getTorrents();
@@ -358,7 +430,7 @@ export class Tracker {
           for (const [, p] of Object.entries(tor.peers || {})) {
             if (p.left === 0) c++; else inc++;
           }
-          infos.push({ info_hash: ih, complete: c, incomplete: inc, downloaded: tor.completed });
+          infos.push({ info_hash: hexToBytes(ih), complete: c, incomplete: inc, downloaded: tor.completed });
         }
       }
       return this._bencodeOk({ files: infos });

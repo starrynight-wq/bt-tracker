@@ -20,9 +20,26 @@
  */
 
 import { decodeSync } from '../bencode.js';
+import { percentEncodeBytes } from '../http-query.js';
 
 /** udp trackers are unsupported on both runtimes (no UDP in Workers). */
 export const UDP_SCHEME = 'udp:';
+
+/*
+ * Query parameters that carry 20 raw bytes. They arrive from parseRawQuery as
+ * latin-1 strings (one char per byte) and MUST be percent-encoded byte by byte.
+ * Using URLSearchParams for them would UTF-8 encode every byte >= 0x80 into two
+ * bytes, corrupting the info_hash and making upstream trackers return nothing.
+ */
+const BINARY_PARAMS = new Set(['info_hash', 'peer_id']);
+
+function encodeParamValue(key, value) {
+  const str = String(value);
+  if (BINARY_PARAMS.has(key) && /^[\x00-\xff]{20}$/.test(str)) {
+    return percentEncodeBytes(str);
+  }
+  return encodeURIComponent(str);
+}
 
 export function isUdpTracker(url) {
   return typeof url === 'string' && url.trim().toLowerCase().startsWith(UDP_SCHEME);
@@ -38,7 +55,8 @@ export function parseAnnounceResponse(bytes) {
   }
   if (!decoded || typeof decoded !== 'object') return { ok: false, error: 'invalid announce body' };
   if (decoded['failure reason'] !== undefined) {
-    return { ok: false, error: String(decoded['failure reason']) };
+    const reason = decoded['failure reason'];
+    return { ok: false, error: typeof reason === 'string' ? reason : 'upstream failure' };
   }
 
   const peers = [];
@@ -46,7 +64,11 @@ export function parseAnnounceResponse(bytes) {
   if (Array.isArray(p)) {
     for (const item of p) {
       if (item && item.ip && item.port !== undefined) {
-        peers.push({ ip: String(item.ip), port: Number(item.port), peerId: item.peer_id || '' });
+        const ipBytes = item.ip;
+        const ip = ipBytes instanceof Uint8Array
+          ? [...ipBytes].join('.')
+          : String(ipBytes);
+        peers.push({ ip, port: Number(item.port), peerId: item.peer_id || '' });
       }
     }
   } else if (p instanceof Uint8Array) {
@@ -64,14 +86,49 @@ export function parseAnnounceResponse(bytes) {
   };
 }
 
-/** Build the upstream announce URL with the client's announce parameters. */
+/**
+ * Build the upstream announce URL with the client's announce parameters.
+ *
+ * The URL is assembled manually (not via URLSearchParams) so binary parameters
+ * are percent-encoded per byte; see BINARY_PARAMS above.
+ */
 export function buildAnnounceUrl(baseUrl, params) {
-  const u = new URL(baseUrl);
+  const base = String(baseUrl);
+  const hashIndex = base.indexOf('#');
+  const withoutHash = hashIndex >= 0 ? base.slice(0, hashIndex) : base;
+  const qIndex = withoutHash.indexOf('?');
+  const pathPart = qIndex >= 0 ? withoutHash.slice(0, qIndex) : withoutHash;
+  const existingQuery = qIndex >= 0 ? withoutHash.slice(qIndex + 1) : '';
+
+  const parts = [];
+  if (existingQuery) parts.push(existingQuery);
+
+  // Track which keys the caller overrides so we do not duplicate them.
+  const overrides = new Set();
   for (const [k, v] of Object.entries(params || {})) {
-    if (v === undefined || v === null) continue;
-    u.searchParams.set(k, String(v));
+    if (v === undefined || v === null || v === '') continue;
+    overrides.add(k);
   }
-  return u.toString();
+
+  // Drop pre-existing occurrences of overridden keys (some tracker URLs ship
+  // a baked-in "?info_hash=..." placeholder).
+  const kept = parts.length === 0
+    ? []
+    : existingQuery.split('&').filter((pair) => {
+        if (!pair) return false;
+        const eq = pair.indexOf('=');
+        const key = eq < 0 ? pair : pair.slice(0, eq);
+        let decodedKey = key;
+        try { decodedKey = decodeURIComponent(key); } catch { /* keep raw */ }
+        return !overrides.has(decodedKey);
+      });
+
+  const query = kept.slice();
+  for (const [k, v] of Object.entries(params || {})) {
+    if (v === undefined || v === null || v === '') continue;
+    query.push(encodeURIComponent(k) + '=' + encodeParamValue(k, v));
+  }
+  return query.length > 0 ? `${pathPart}?${query.join('&')}` : pathPart;
 }
 
 /**

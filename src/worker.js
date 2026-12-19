@@ -73,7 +73,15 @@ export default {
 
     // tracker endpoints (public: BitTorrent clients must not need the password)
     if (path === '/announce' || path === '/scrape' || path === '/stats') {
-      return tracker.handleRequest(request, { budgetMs });
+      return tracker.handleRequest(request, {
+        budgetMs,
+        /*
+         * Cloudflare terminates TCP, so the client's real address is only in
+         * these headers. Without it every peer would be keyed as 0.0.0.0 and
+         * filtered out of the peer list, leaving clients with zero peers.
+         */
+        clientIp: request.headers.get('cf-connecting-ip') || ''
+      });
     }
 
     // admin endpoints: protected together with the dashboard
