@@ -44,6 +44,7 @@ if (!TOKEN || !ACCOUNT) {
 }
 
 function log(...args) { console.log('[cf-pages]', ...args); }
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function api(method, endpoint, body, { token = TOKEN, allow404 = false } = {}) {
   const headers = { Authorization: `Bearer ${token}` };
@@ -120,18 +121,42 @@ async function main() {
   }
 
   /* 2b. D1 database (high-frequency data) */
-  let d1Id = null;
+  let d1Id = process.env.BT_D1_ID || null;
+  if (d1Id) log(`D1 ${D1_NAME}: using BT_D1_ID ${d1Id}`);
   if (!SKIP_D1) {
     try {
-      const dbs = await api('GET', `/accounts/${ACCOUNT}/d1/database?per_page=100`);
-      const existing = (dbs.result || []).find((db) => db.name === D1_NAME);
-      if (existing) {
-        d1Id = existing.uuid || existing.id;
-        log(`D1 ${D1_NAME}: exists ${d1Id}`);
-      } else {
-        const created = await api('POST', `/accounts/${ACCOUNT}/d1/database`, { name: D1_NAME });
-        d1Id = created.result.uuid || created.result.id;
-        log(`D1 ${D1_NAME}: created ${d1Id}`);
+      const findD1 = async () => {
+        const dbs = await api('GET', `/accounts/${ACCOUNT}/d1/database?per_page=100`);
+        return (dbs.result || []).find((db) => db.name === D1_NAME) || null;
+      };
+      if (!d1Id) {
+        const existing = await findD1();
+        if (existing) {
+          d1Id = existing.uuid || existing.id;
+          log(`D1 ${D1_NAME}: exists ${d1Id}`);
+        }
+      }
+      if (!d1Id) {
+        try {
+          const created = await api('POST', `/accounts/${ACCOUNT}/d1/database`, { name: D1_NAME });
+          d1Id = created.result.uuid || created.result.id;
+          log(`D1 ${D1_NAME}: created ${d1Id}`);
+        } catch (e) {
+          /*
+           * D1's list API is eventually consistent: when the Worker deploy
+           * created the database moments before, this call can see an empty
+           * list and then fail with 409 "already exists". Poll for it instead
+           * of falling back to KV-only.
+           */
+          if (!/already exists|7502/i.test(e.message)) throw e;
+          for (let i = 0; i < 20 && !d1Id; i++) {
+            await sleep(3000);
+            const db = await findD1();
+            if (db) d1Id = db.uuid || db.id;
+          }
+          if (!d1Id) throw e;
+          log(`D1 ${D1_NAME}: already exists ${d1Id} (detected after retry)`);
+        }
       }
       await api('POST', `/accounts/${ACCOUNT}/d1/database/${d1Id}/query`, { sql: D1_SCHEMA_SQL });
       log('D1 schema: documents table ready');
