@@ -23,6 +23,24 @@ BT_UPSTREAM_TIMEOUT_MS = "2500"
 #   wrangler secret put BT_DASHBOARD_PASSWORD
 # Optional: wrangler secret put BT_DASHBOARD_USER  (default: admin)
 
+# ---------------------------------------------------------------------------
+# D1 database for the HIGH-FREQUENCY data (torrents/peers, tracker usage,
+# priority and health state). KV writes are metered per key (~1000/day on the
+# free plan) and an announce mutates several documents, so KV hits its quota
+# almost immediately; D1 allows ~100k rows written / 5M rows read per day.
+#
+# Create it once and paste the id below (or delete this block to keep using KV):
+#   npx wrangler d1 create bt-tracker
+#   npx wrangler d1 execute bt-tracker --remote --command \
+#     "CREATE TABLE IF NOT EXISTS documents (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)"
+#
+# When BT_DB is bound, the worker stores everything in D1 and the KV
+# namespaces below are ignored.
+# [[d1_databases]]
+# binding = "BT_DB"
+# database_name = "bt-tracker"
+# database_id = "<your-d1-database-id>"
+
 [[kv_namespaces]]
 binding = "BT_TORRENTS"
 id = "72f853bb710140fb9f56cac7d1cc574d"

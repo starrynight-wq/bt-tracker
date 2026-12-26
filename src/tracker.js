@@ -71,6 +71,15 @@ import {
   maintainHealth
 } from './tracker-health.js';
 import {
+  INITIAL_PRIORITY,
+  PRIORITY_OUTCOME,
+  classifyPriorityOutcome,
+  applyPriority,
+  clampPriority,
+  priorityBand,
+  orderByPriority
+} from './tracker-priority.js';
+import {
   fetchTrackerLists,
   parseTrackerListText,
   MAX_TRACKER_LIST_SOURCES,
@@ -647,7 +656,13 @@ export class Tracker {
   async addTracker(url, enabled = true, note) {
     const reason = validateTrackerUrl(url);
     if (reason) return { ok: false, error: reason };
-    await this._store.putTracker(url.trim(), { url: url.trim(), enabled, addedAt: Date.now(), note });
+    await this._store.putTracker(url.trim(), {
+      url: url.trim(),
+      enabled,
+      addedAt: Date.now(),
+      note,
+      priority: INITIAL_PRIORITY
+    });
     return { ok: true };
   }
 
@@ -698,6 +713,7 @@ export class Tracker {
         const next = { ...current, url };
         if (item.enabled !== undefined) next.enabled = !!item.enabled;
         if (item.note !== undefined) next.note = String(item.note);
+        if (!Number.isFinite(Number(next.priority))) next.priority = INITIAL_PRIORITY;
         updates.set(url, next);
         updated++;
       } else {
@@ -705,7 +721,8 @@ export class Tracker {
           url,
           enabled: item.enabled !== false,
           addedAt: now,
-          note: item.note !== undefined ? String(item.note) : ''
+          note: item.note !== undefined ? String(item.note) : '',
+          priority: INITIAL_PRIORITY
         });
         imported++;
       }
@@ -791,6 +808,7 @@ export class Tracker {
         url: t.url || '',
         enabled: !!t.enabled,
         note: t.note || '',
+        priority: clampPriority(t.priority),
         addedAt: t.addedAt || 0,
         lastUsedAt: t.lastUsedAt || 0
       }))
@@ -949,14 +967,44 @@ export class Tracker {
     await this._store.deleteTracker(url);
     return { ok: true };
   }
-  async setTracker(url, { enabled, note } = {}) {
+  async setTracker(url, { enabled, note, priority, resetPriority } = {}) {
     const tr = await this._store.getTrackers();
     const cfg = tr.get(url);
     if (!cfg) return { ok: false, error: 'not found' };
-    if (enabled !== undefined) cfg.enabled = enabled;
+    if (enabled !== undefined) {
+      cfg.enabled = enabled;
+      // A manual enable/disable overrides any automatic disabledBy marker.
+      if (enabled) delete cfg.disabledBy;
+    }
     if (note !== undefined) cfg.note = note;
+    if (priority !== undefined) cfg.priority = clampPriority(priority);
+    if (resetPriority) cfg.priority = INITIAL_PRIORITY;
+    if (!Number.isFinite(Number(cfg.priority))) cfg.priority = INITIAL_PRIORITY;
     await this._store.putTracker(url, cfg);
     return { ok: true };
+  }
+  /*
+   * Reset priorities in bulk (dashboard "重置优先级"): sets every tracker back
+   * to 50 and re-enables trackers that were disabled by the priority kill
+   * switch (disabledBy === 'priority'). Manually disabled trackers and ones
+   * stopped by the health rules stay disabled; health penalties are untouched.
+   */
+  async resetPriorities() {
+    const tr = await this._store.getTrackers({ writeEmptyMarker: false });
+    const updates = new Map();
+    const now = Date.now();
+    let reenabled = 0;
+    for (const [url, cfg] of tr) {
+      const next = { ...cfg, priority: INITIAL_PRIORITY };
+      if (cfg.disabledBy === 'priority') {
+        next.enabled = true;
+        delete next.disabledBy;
+        reenabled++;
+      }
+      updates.set(url, next);
+    }
+    if (updates.size > 0) await this._store.putTrackers(updates);
+    return { ok: true, count: updates.size, reenabled, at: now };
   }
   /*
    * List external trackers with their usage status.
@@ -1000,6 +1048,8 @@ export class Tracker {
         url,
         enabled: !!cfg.enabled,
         note: cfg.note || '',
+        priority: clampPriority(cfg.priority),
+        priorityBand: priorityBand(clampPriority(cfg.priority)),
         addedAt: cfg.addedAt || 0,
         lastUsedAt,
         usedToday,
@@ -1206,32 +1256,51 @@ export class Tracker {
     }
     if (enabled.length === 0) return { plan: [], enabledCount: 0, cursor: 0 };
 
-    const max = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : enabled.length;
-    const enabledSet = new Set(enabled);
+    /*
+     * Fan-out order is PRIORITY FIRST (lower number = earlier), as specified:
+     * "按照优先级从低到高扇出". Higher-priority (better performing) trackers
+     * therefore get the budget before worse ones. Priority never applies to
+     * non-tracker connections, which are fixed at priority 0 and not planned
+     * here.
+     */
+    const prioritized = orderByPriority(enabled, (url) => all.get(url));
+
+    const max = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : prioritized.length;
+    const enabledSet = new Set(prioritized);
     const seen = new Set();
-    const plan = [];
+    const pendingOrder = [];
 
     // 1. pending URLs first (skip ones that were disabled/removed since)
     for (const url of torrent.pendingUpstreams || []) {
-      if (plan.length >= max) break;
+      if (pendingOrder.length >= max) break;
       if (typeof url !== 'string' || !enabledSet.has(url) || seen.has(url)) continue;
       seen.add(url);
-      plan.push(url);
+      pendingOrder.push(url);
     }
 
-    // 2. rotating window over the remaining enabled trackers
+    // 2. rotating window over the remaining enabled trackers, in priority order.
+    // Only use the leftover slots so pending + window never exceed `max`.
     const cursor = Number.isFinite(Number(torrent.upstreamCursor)) && Number(torrent.upstreamCursor) >= 0
-      ? Number(torrent.upstreamCursor) % enabled.length
+      ? Number(torrent.upstreamCursor) % prioritized.length
       : 0;
     let nextCursor = cursor;
-    for (let i = 0; i < enabled.length && plan.length < max; i++) {
-      const idx = (cursor + i) % enabled.length;
-      const url = enabled[idx];
+    const windowBudget = Math.max(0, max - pendingOrder.length);
+    const windowOrder = [];
+    for (let i = 0; i < prioritized.length && windowOrder.length < windowBudget; i++) {
+      const idx = (cursor + i) % prioritized.length;
+      const url = prioritized[idx];
       if (seen.has(url)) continue;
       seen.add(url);
-      plan.push(url);
-      nextCursor = (idx + 1) % enabled.length;
+      windowOrder.push(url);
+      nextCursor = (idx + 1) % prioritized.length;
     }
+
+    /*
+     * Pending items keep their existing place (finish what we started), but the
+     * final batch is still ordered by priority so a high-priority tracker is
+     * contacted before a low-priority one inside the same announce.
+     */
+    const plan = orderByPriority([...pendingOrder, ...windowOrder], (url) => all.get(url));
 
     return { plan, enabledCount: enabled.length, cursor: nextCursor };
   }
@@ -1293,26 +1362,56 @@ export class Tracker {
       const cfg = trackers.get(url);
       if (!cfg) continue;
 
-      const outcome = classifyResult(result);
-      if (outcome === 'neutral') continue;
-
-      const outcome2 = recordOutcome(cfg.health, outcome, now, {
-        error: result.error,
-        kind: result.kind
-      });
-      if (!outcome2.changed) continue;
-
-      const next = { ...cfg, health: outcome2.health };
       /*
-       * "Stopped service" also disables the tracker immediately (rule 3) and
-       * schedules its deletion; maintainHealth() performs the deletion.
+       * Health and priority are independent verdicts:
+       *   - health cares about "is the host alive", so a protocol-level
+       *     "retry later" answer is NEUTRAL and never punished;
+       *   - priority cares about "how useful was this attempt", so that same
+       *     answer is a VALID return and improves the tracker by 1.
+       * Therefore a neutral health outcome must NOT skip the priority update.
        */
-      if (outcome2.health.state === HEALTH_STATE.STOPPED) {
+      const healthOutcome = classifyResult(result);
+      const priorityOutcome = classifyPriorityOutcome(result);
+      if (healthOutcome === 'neutral' && priorityOutcome === PRIORITY_OUTCOME.NEUTRAL) continue;
+
+      let nextHealth = cfg.health;
+      let healthChanged = false;
+      let healthTransition = null;
+      if (healthOutcome !== 'neutral') {
+        const applied = recordOutcome(cfg.health, healthOutcome, now, {
+          error: result.error,
+          kind: result.kind
+        });
+        nextHealth = applied.health;
+        healthChanged = applied.changed;
+        healthTransition = applied.transition;
+      }
+
+      /*
+       * Priority rules:
+       *   returned peers            -> -3
+       *   valid answer without peers-> -1 (includes protocol "retry later")
+       *   no conforming result      -> +2, disable at 100
+       */
+      const prio = applyPriority(cfg.priority, priorityOutcome);
+
+      if (!healthChanged && !prio.changed && !prio.disabled) continue;
+
+      const next = { ...cfg, health: nextHealth, priority: prio.priority };
+      /*
+       * "Stopped service" (health rule 3) and priority reaching 100 both
+       * disable the tracker immediately.
+       */
+      if (prio.disabled || (nextHealth && nextHealth.state === HEALTH_STATE.STOPPED)) {
         next.enabled = false;
+        next.disabledBy = prio.disabled ? 'priority' : 'health';
       }
       updates.set(url, next);
-      if (outcome2.transition) {
-        transitions.push({ url, transition: outcome2.transition, state: outcome2.health.state });
+      if (healthTransition) {
+        transitions.push({ url, transition: healthTransition, state: nextHealth.state });
+      }
+      if (prio.disabled) {
+        transitions.push({ url, transition: 'priority_disabled', priority: prio.priority });
       }
     }
 
@@ -1323,7 +1422,7 @@ export class Tracker {
       this._upstreamStats.lastTransition = transitions[transitions.length - 1];
       this._upstreamStats.transitions = (this._upstreamStats.transitions || 0) + transitions.length;
       for (const t of transitions) {
-        console.warn(`[tracker] upstream ${t.state}: ${t.url}`);
+        console.warn(`[tracker] upstream ${t.state || t.transition}: ${t.url}`);
       }
     }
     return transitions;
@@ -1354,9 +1453,12 @@ export class Tracker {
     for (const [url, cfg] of trackers) {
       if (!includeStopped && cfg.health && cfg.health.state === HEALTH_STATE.STOPPED) continue;
       const info = describeHealth(cfg, now);
+      const priority = clampPriority(cfg.priority);
       items.push({
         url,
         enabled: !!cfg.enabled,
+        priority,
+        priorityBand: priorityBand(priority),
         state: info.state,
         label: info.label,
         available: info.available,
@@ -1376,10 +1478,24 @@ export class Tracker {
       acc[it.state] = (acc[it.state] || 0) + 1;
       return acc;
     }, {});
-    return { ok: true, count: items.length, byState, trackers: items };
+    /*
+     * Fan-out order preview: available trackers sorted by priority (low first),
+     * exactly the order _collectUpstreamPlan uses. Non-tracker connections are
+     * fixed at priority 0 and intentionally absent from this list.
+     */
+    const fanOutOrder = items
+      .filter((it) => it.enabled && it.available)
+      .sort((a, b) => a.priority - b.priority)
+      .map((it) => ({ url: it.url, priority: it.priority }));
+    const byPriorityBand = items.reduce((acc, it) => {
+      acc[it.priorityBand] = (acc[it.priorityBand] || 0) + 1;
+      return acc;
+    }, {});
+    return { ok: true, count: items.length, byState, byPriorityBand, fanOutOrder, trackers: items };
   }
 
-  /* Simple Set<ip:port> de-duplication; local peers keep priority. */  _mergePeers(localPeers, extPeers, numwant) {
+  /* Simple Set<ip:port> de-duplication; local peers keep priority. */
+  _mergePeers(localPeers, extPeers, numwant) {
     const seen = new Set();
     const out = [];
     const push = (p, peerId) => {

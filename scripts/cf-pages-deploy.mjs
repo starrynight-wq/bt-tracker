@@ -7,10 +7,14 @@
  * It will:
  *   1. verify the token
  *   2. create the Pages project if missing (production branch: main)
- *   3. upload public/ assets (hash-addressed) including dashboard.html
- *   4. upload src/worker-bundle.js as an advanced-mode _worker.js bundle
- *   5. attach _routes.json and project env vars (KV/plain/secret)
- *   6. print the production URL and latest deployment id
+ *   3. create the D1 database `bt-tracker` if missing and ensure its table
+ *      exists, then bind it as BT_DB (high-frequency data; avoids KV write quota)
+ *   4. upload public/ assets (hash-addressed) including dashboard.html
+ *   5. upload src/worker-bundle.js as an advanced-mode _worker.js bundle
+ *   6. attach _routes.json and project env vars (KV/plain/secret/D1)
+ *   7. print the production URL and latest deployment id
+ *
+ * Set SKIP_D1=1 to deploy KV-only.
  *
  * This project only aggregates BitTorrent tracker announces; it is not a
  * general-purpose proxy.
@@ -28,6 +32,9 @@ const PROJECT = process.env.CF_PAGES_PROJECT || 'bt-tracker-pages';
 const BRANCH = process.env.CF_PAGES_BRANCH || 'main';
 const PASSWORD = process.env.DASHBOARD_PASSWORD;
 const USER = process.env.DASHBOARD_USER || 'admin';
+const D1_NAME = process.env.BT_D1_NAME || 'bt-tracker';
+const SKIP_D1 = process.env.SKIP_D1 === '1' || process.env.SKIP_D1 === 'true';
+const D1_SCHEMA_SQL = 'CREATE TABLE IF NOT EXISTS documents (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)';
 const BASE = 'https://api.cloudflare.com/client/v4';
 const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 
@@ -112,6 +119,30 @@ async function main() {
     log('project exists:', PROJECT, '->', project.subdomain);
   }
 
+  /* 2b. D1 database (high-frequency data) */
+  let d1Id = null;
+  if (!SKIP_D1) {
+    try {
+      const dbs = await api('GET', `/accounts/${ACCOUNT}/d1/database?per_page=100`);
+      const existing = (dbs.result || []).find((db) => db.name === D1_NAME);
+      if (existing) {
+        d1Id = existing.uuid || existing.id;
+        log(`D1 ${D1_NAME}: exists ${d1Id}`);
+      } else {
+        const created = await api('POST', `/accounts/${ACCOUNT}/d1/database`, { name: D1_NAME });
+        d1Id = created.result.uuid || created.result.id;
+        log(`D1 ${D1_NAME}: created ${d1Id}`);
+      }
+      await api('POST', `/accounts/${ACCOUNT}/d1/database/${d1Id}/query`, { sql: D1_SCHEMA_SQL });
+      log('D1 schema: documents table ready');
+    } catch (e) {
+      log('D1 setup warning (continuing KV-only):', e.message);
+      d1Id = null;
+    }
+  } else {
+    log('D1 disabled via SKIP_D1: deploying KV-only');
+  }
+
   /* 2. project env vars / secret (KV bindings are attached in the worker bundle metadata) */
   const envVars = {
     BT_INTERVAL: { value: '1800', type: 'plain_text' },
@@ -128,18 +159,40 @@ async function main() {
     BT_ALERTS: { namespace_id: process.env.BT_ALERTS_ID || '1a3a135aec384a2498d983cc41d2a57a' }
   };
   const perEnv = { env_vars: envVars, kv_namespaces: kvNamespaces };
-  project = await api('PATCH', `/accounts/${ACCOUNT}/pages/projects/${PROJECT}`, {
-    deployment_configs: {
-      production: {
-        ...perEnv,
-        ...(project.deployment_configs && project.deployment_configs.production && project.deployment_configs.production.wrangler_config_hash
-          ? { wrangler_config_hash: project.deployment_configs.production.wrangler_config_hash }
-          : {})
-      },
-      preview: { ...perEnv }
+  if (d1Id) perEnv.d1_databases = { BT_DB: { id: d1Id } };
+  const productionWrangler = project.deployment_configs
+    && project.deployment_configs.production
+    && project.deployment_configs.production.wrangler_config_hash
+    ? { wrangler_config_hash: project.deployment_configs.production.wrangler_config_hash }
+    : {};
+  try {
+    project = await api('PATCH', `/accounts/${ACCOUNT}/pages/projects/${PROJECT}`, {
+      deployment_configs: {
+        production: { ...perEnv, ...productionWrangler },
+        preview: { ...perEnv }
+      }
+    });
+    log('project env vars + KV/D1 bindings set', PASSWORD ? '(dashboard password: enabled)' : '(dashboard password: NOT set)');
+  } catch (e) {
+    if (d1Id && perEnv.d1_databases) {
+      /*
+       * Older API versions reject d1_databases in deployment_configs; the D1
+       * binding is still attached through the deployment's worker bundle
+       * metadata below, so continue without it.
+       */
+      log('project config rejected with d1_databases, retrying without it:', e.message);
+      delete perEnv.d1_databases;
+      project = await api('PATCH', `/accounts/${ACCOUNT}/pages/projects/${PROJECT}`, {
+        deployment_configs: {
+          production: { ...perEnv, ...productionWrangler },
+          preview: { ...perEnv }
+        }
+      });
+      log('project env vars + KV bindings set (D1 via bundle metadata only)');
+    } else {
+      throw e;
     }
-  });
-  log('project env vars + KV bindings set', PASSWORD ? '(dashboard password: enabled)' : '(dashboard password: NOT set)');
+  }
 
   /* 3. prepare deployment directory: public assets + advanced-mode _worker.js */
   const deployDir = path.join(tmpdir(), `bt-pages-${Date.now()}`);
@@ -197,6 +250,7 @@ async function main() {
     { type: 'plain_text', name: 'BT_ANNOUNCE_BUDGET_MS', text: '8000' },
     { type: 'plain_text', name: 'BT_UPSTREAM_TIMEOUT_MS', text: '2500' }
   ];
+  if (d1Id) bindings.push({ type: 'd1', name: 'BT_DB', id: d1Id });
   const inner = new FormData();
   inner.append('metadata', new Blob([JSON.stringify({
     main_module: '_worker.js',
@@ -226,7 +280,8 @@ async function main() {
     deploymentId: deployment.id,
     deploymentUrl: deployment.url,
     aliases: deployment.aliases,
-    passwordProtected: !!PASSWORD
+    passwordProtected: !!PASSWORD,
+    d1Id
   }, null, 2));
 }
 

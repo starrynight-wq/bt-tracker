@@ -25,6 +25,7 @@
  */
 
 import { KvStore } from './store.js';
+import { D1Store } from './d1-store.js';
 import { Tracker } from './tracker.js';
 import { createCloudflareAdapter } from './adapters/cloudflare.js';
 import { getDashboardAuth, checkDashboardAuth, dashboardUnauthorized } from './auth.js';
@@ -36,14 +37,88 @@ const ENV_DEFAULT_TRACKER_ID = 'bt-tracker';
 const ENV_DEFAULT_BUDGET_MS = 8000;
 const ENV_DEFAULT_UPSTREAM_TIMEOUT_MS = 2500;
 
-function makeStore(torrentsNs, trackersNs, alertsNs) {
-  return new KvStore({ torrentsNamespace: torrentsNs, trackersNamespace: trackersNs, alertsNamespace: alertsNs });
+/*
+ * Storage backend selection:
+ *   BT_DB (D1 binding) present -> D1 for the high-frequency data
+ *   (torrents, peers, tracker usage/priority/health, alerts, subscription),
+ *   which keeps KV's per-key write quota out of the announce hot path.
+ *   Otherwise the legacy KV namespaces are used.
+ */
+function makeStore(env) {
+  if (env && env.BT_DB && typeof env.BT_DB.prepare === 'function') {
+    return new D1Store({ db: env.BT_DB });
+  }
+  return new KvStore({
+    torrentsNamespace: env && env.BT_TORRENTS,
+    trackersNamespace: env && env.BT_TRACKERS,
+    alertsNamespace: env && env.BT_ALERTS
+  });
+}
+
+/*
+ * One-time KV -> D1 migration.
+ *
+ * Upgrading an existing deployment to D1 must not lose the imported tracker
+ * list / alerts / subscription. On the first request after the D1 binding is
+ * added, copy the low-volume configuration documents from KV and record a
+ * marker so this runs exactly once. Torrents (peer state) are intentionally not
+ * migrated: clients re-announce, so peers repopulate within one interval.
+ */
+let kvMigrationPromises = null; // WeakMap<D1 binding, Promise> once per isolate
+async function migrateKvToD1Once(store, env) {
+  if (!store || store.kind !== 'd1') return;
+  if (!env || !env.BT_TRACKERS) return;
+  if (!kvMigrationPromises) kvMigrationPromises = new WeakMap();
+  if (kvMigrationPromises.has(env.BT_DB)) return kvMigrationPromises.get(env.BT_DB);
+
+  const promise = (async () => {
+    try {
+      const done = await store.getMeta('kv-migrated');
+      if (done) return;
+
+      const kv = new KvStore({
+        torrentsNamespace: env.BT_TORRENTS,
+        trackersNamespace: env.BT_TRACKERS,
+        alertsNamespace: env.BT_ALERTS
+      });
+
+      const [trackers, alerts, sync] = await Promise.all([
+        kv.getTrackers({ writeEmptyMarker: false }),
+        kv.getAlerts(),
+        kv.getSyncState()
+      ]);
+
+      if (trackers.size > 0) await store.putTrackers(trackers);
+      if (alerts.size > 0) {
+        const updates = new Map(alerts);
+        for (const [id, cfg] of updates) await store.putAlert(id, cfg);
+      }
+      if (sync) await store.putSyncState(sync);
+
+      await store.setMeta('kv-migrated', {
+        at: Date.now(),
+        trackers: trackers.size,
+        alerts: alerts.size,
+        sync: !!sync
+      });
+      console.log(`[tracker] migrated ${trackers.size} tracker(s) from KV to D1`);
+    } catch (e) {
+      // Never block requests on a failed migration; retry on a later request.
+      kvMigrationPromises.delete(env.BT_DB);
+      console.error('[tracker] KV -> D1 migration failed (will retry)', e && (e.message || e));
+    }
+  })();
+  kvMigrationPromises.set(env.BT_DB, promise);
+  return promise;
 }
 
 export default {
   async fetch(request, env) {
     env = env || {};
-    const store = makeStore(env.BT_TORRENTS, env.BT_TRACKERS, env.BT_ALERTS);
+    const store = makeStore(env);
+    /* D1 needs its table created once per isolate; a no-op for KV. */
+    if (typeof store.ensureSchema === 'function') await store.ensureSchema();
+    await migrateKvToD1Once(store, env);
     const budgetMs = Number(env.BT_ANNOUNCE_BUDGET_MS || ENV_DEFAULT_BUDGET_MS);
     const tracker = new Tracker({
       store,
@@ -208,12 +283,16 @@ async function adminHandler(request, tracker, url) {
       if (method === 'POST') return json(await tracker.maintainUpstreamHealth());
       return json({ ok: false, error: 'method not allowed' }, 405);
     }
+    if (path === '/admin/upstreams/priorities/reset') {
+      if (method !== 'POST') return json({ ok: false, error: 'method not allowed' }, 405);
+      return json(await tracker.resetPriorities());
+    }
 
     const m = path.match(/^\/admin\/trackers\/(.+)$/);
     if (m) {
       const targetUrl = decodeURIComponent(m[1]);
       if (method === 'DELETE') return json(await tracker.removeTracker(targetUrl));
-      if (method === 'PATCH') return json(await tracker.setTracker(targetUrl, { enabled: body && body.enabled, note: body && body.note }));
+      if (method === 'PATCH') return json(await tracker.setTracker(targetUrl, { enabled: body && body.enabled, note: body && body.note, priority: body && body.priority }));
       return json({ ok: false, error: 'method not allowed' }, 405);
     }
     // admin alerts API

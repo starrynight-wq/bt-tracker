@@ -7,10 +7,16 @@
  * It will:
  *   1. verify the API token
  *   2. create the three KV namespaces if missing (BT_TORRENTS/BT_TRACKERS/BT_ALERTS)
- *   3. upload src/worker-bundle.js as the `bt-tracker` Worker (module syntax)
- *      with KV + plain-text bindings
- *   4. enable the workers.dev subdomain
- *   5. smoke-test the deployed endpoints
+ *   3. create the D1 database `bt-tracker` if missing, create its `documents`
+ *      table, and bind it as BT_DB (high-frequency data lives here so KV's
+ *      per-key write quota is never the bottleneck)
+ *   4. upload src/worker-bundle.js as the `bt-tracker` Worker (module syntax)
+ *      with KV + D1 + plain-text bindings
+ *   5. enable the workers.dev subdomain
+ *   6. smoke-test the deployed endpoints
+ *
+ * Set SKIP_D1=1 to deploy KV-only (the worker falls back to KV when BT_DB is
+ * not bound).
  *
  * This is still the tracker aggregation service only; it is not a general proxy.
  */
@@ -20,8 +26,11 @@ import { readFile } from 'node:fs/promises';
 const TOKEN = process.env.CF_TOKEN;
 const ACCOUNT = process.env.CF_ACCOUNT;
 const SCRIPT_NAME = process.env.CF_SCRIPT_NAME || 'bt-tracker';
+const D1_NAME = process.env.BT_D1_NAME || 'bt-tracker';
+const SKIP_D1 = process.env.SKIP_D1 === '1' || process.env.SKIP_D1 === 'true';
 const BASE = 'https://api.cloudflare.com/client/v4';
 const KV_TITLES = ['BT_TORRENTS', 'BT_TRACKERS', 'BT_ALERTS'];
+const D1_SCHEMA_SQL = 'CREATE TABLE IF NOT EXISTS documents (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)';
 
 if (!TOKEN || !ACCOUNT) {
   console.error('CF_TOKEN and CF_ACCOUNT are required');
@@ -70,6 +79,31 @@ async function main() {
     }
   }
 
+  /* 2b. D1 database (high-frequency data) */
+  let d1Id = null;
+  if (!SKIP_D1) {
+    try {
+      const dbs = await api('GET', `/accounts/${ACCOUNT}/d1/database?per_page=100`);
+      const existing = (dbs.result || []).find((db) => db.name === D1_NAME);
+      if (existing) {
+        d1Id = existing.uuid || existing.id;
+        log(`D1 ${D1_NAME}: exists ${d1Id}`);
+      } else {
+        const created = await api('POST', `/accounts/${ACCOUNT}/d1/database`, { name: D1_NAME });
+        d1Id = created.result.uuid || created.result.id;
+        log(`D1 ${D1_NAME}: created ${d1Id}`);
+      }
+      /* Ensure the documents table exists (idempotent). */
+      await api('POST', `/accounts/${ACCOUNT}/d1/database/${d1Id}/query`, { sql: D1_SCHEMA_SQL });
+      log('D1 schema: documents table ready');
+    } catch (e) {
+      log('D1 setup warning (continuing KV-only):', e.message);
+      d1Id = null;
+    }
+  } else {
+    log('D1 disabled via SKIP_D1: deploying KV-only');
+  }
+
   /* 3. upload Worker (single-file bundle) */
   const source = await readFile('src/worker-bundle.js', 'utf8');
   const password = process.env.DASHBOARD_PASSWORD;
@@ -84,6 +118,10 @@ async function main() {
     { type: 'plain_text', name: 'BT_ANNOUNCE_BUDGET_MS', text: '8000' },
     { type: 'plain_text', name: 'BT_UPSTREAM_TIMEOUT_MS', text: '2500' }
   ];
+  if (d1Id) {
+    bindings.push({ type: 'd1', name: 'BT_DB', id: d1Id });
+    log('D1 binding: BT_DB attached');
+  }
   if (password) {
     // secret_text keeps the password out of readable bindings in the dashboard
     bindings.push({ type: 'secret_text', name: 'BT_DASHBOARD_PASSWORD', text: password });
@@ -156,7 +194,7 @@ async function main() {
   }
 
   log('DEPLOY OK');
-  console.log(JSON.stringify({ workerUrl, kvIds, liveSmoke: checks.length > 0, stats: statsJson }, null, 2));
+  console.log(JSON.stringify({ workerUrl, kvIds, d1Id, liveSmoke: checks.length > 0, stats: statsJson }, null, 2));
 }
 
 main().catch((e) => {

@@ -245,7 +245,7 @@ const server = createServer(async (req, res) => {
         send(200, JSON.stringify(r), 'application/json');
       } else if (method === 'PATCH') {
         const d = body ? JSON.parse(body || '{}') : {};
-        const r = await tracker.setTracker(url2, { enabled: d.enabled, note: d.note });
+        const r = await tracker.setTracker(url2, { enabled: d.enabled, note: d.note, priority: d.priority });
         send(200, JSON.stringify(r), 'application/json');
       } else {
         send(405, JSON.stringify({ ok: false, error: 'method not allowed' }), 'application/json');
@@ -327,6 +327,14 @@ const server = createServer(async (req, res) => {
       } else {
         send(405, JSON.stringify({ ok: false, error: 'method not allowed' }), 'application/json');
       }
+      return;
+    }
+    if (path === '/admin/upstreams/priorities/reset') {
+      if (method !== 'POST') {
+        send(405, JSON.stringify({ ok: false, error: 'method not allowed' }), 'application/json');
+        return;
+      }
+      send(200, JSON.stringify(await tracker.resetPriorities()), 'application/json');
       return;
     }
 

@@ -141,14 +141,20 @@
   <!-- 上游可用性状态 -->
   <section class="section">
     <div class="section-title" style="justify-content:space-between;">
-      <span>🩺 上游可用性</span>
-      <button class="btn btn-sm" onclick="loadUpstreamHealth()">刷新</button>
+      <span>🩺 上游可用性与优先级</span>
+      <span style="display:flex; gap:8px;">
+        <button class="btn btn-sm" onclick="loadUpstreamHealth()">刷新</button>
+        <button class="btn btn-sm" onclick="resetPriorities()">重置优先级</button>
+      </span>
     </div>
     <p class="muted" style="margin-bottom:12px;">
       自动判定规则：1 小时内连续 5 次无合规响应 → 暂时不可用（12 小时不请求）；
       7 天内 3 次暂时不可用 → 长期不可用（30 天不请求）；
       180 天内 3 次长期不可用 → 停止服务（禁用，180 天后删除）。
       <br>「无合规响应」包括 4xx/5xx、超时、无法解析、不可达；<b>不</b>包括「返回合法但无 peer」或「要求稍后再试」。
+      <br><b>优先级</b>：每个 tracker 初始 50（范围 1–100），每次客户端请求按优先级<b>从低到高</b>扇出；
+      返回 peer → −3，合法但无 peer → −1，无合规结果 → +2；<b>达到 100 自动禁用</b>。
+      「除 tracker 外的所有连接优先级固定为 0」，不参与此处调度。
     </p>
     <div id="upstreamHealthSummary" class="bulk-hint"></div>
     <div id="upstreamHealthList" class="loading">加载中...</div>
@@ -324,25 +330,29 @@ async function loadUpstreamHealth() {
   const summaryEl = document.getElementById('upstreamHealthSummary');
   try {
     const r = await api('/admin/upstreams/health');
-    const items = (r.trackers || []).filter((t) => t.state !== 'ok' || !t.available);
+    const items = (r.trackers || []).filter((t) => t.state !== 'ok' || !t.available || t.priority !== 50);
     const by = r.byState || {};
+    const byBand = r.byPriorityBand || {};
     summaryEl.textContent =
       `共 ${r.count} 个上游 · 正常 ${by.ok || 0} · 暂时不可用 ${by.temporarily_unavailable || 0}` +
-      ` · 长期不可用 ${by.longterm_unavailable || 0} · 停止服务 ${by.stopped || 0}`;
+      ` · 长期不可用 ${by.longterm_unavailable || 0} · 停止服务 ${by.stopped || 0}` +
+      ` ｜ 优先级：高 ${byBand.high || 0} · 正常 ${byBand.normal || 0} · 低 ${byBand.low || 0} · 已禁用 ${byBand.disabled || 0}`;
 
     if (items.length === 0) {
-      listEl.innerHTML = '<div class="empty">所有上游目前均正常。</div>';
+      listEl.innerHTML = '<div class="empty">所有上游目前均正常（优先级均为 50）。</div>';
       return;
     }
-    items.sort((a, b) => (a.state === b.state ? 0 : a.state === 'ok' ? 1 : -1));
-    let html = '<table><thead><tr><th>URL</th><th>状态</th><th>1h 失败</th><th>7d 标记</th><th>180d 标记</th><th>恢复/删除</th><th>最近错误</th></tr></thead><tbody>';
+    items.sort((a, b) => a.priority - b.priority || (a.state === b.state ? 0 : a.state === 'ok' ? 1 : -1));
+    let html = '<table><thead><tr><th>URL</th><th>优先级</th><th>状态</th><th>1h 失败</th><th>7d 标记</th><th>180d 标记</th><th>恢复/删除</th><th>最近错误</th></tr></thead><tbody>';
     for (const t of items) {
       const meta = HEALTH_LABELS[t.state] || { cls: 'badge-warn', text: t.state };
       const when = t.state === 'stopped'
         ? (t.deleteAfter ? '删除于 ' + new Date(t.deleteAfter).toLocaleDateString() : '-')
         : (t.unavailableUntil ? (t.available ? '可重试' : '恢复于 ' + new Date(t.unavailableUntil).toLocaleString()) : '-');
+      const prioCls = t.priority <= 20 ? 'badge-ok' : (t.priority >= 100 ? 'badge-bad' : 'badge-warn');
       html += `<tr>
         <td><span class="hash" title="${t.url}">${t.url.length > 60 ? t.url.slice(0, 57) + '...' : t.url}</span></td>
+        <td><span class="badge ${prioCls}">${t.priority}</span></td>
         <td><span class="badge ${meta.cls}">${meta.text}</span></td>
         <td class="muted">${t.failureCount1h || 0}/5</td>
         <td class="muted">${t.tempMarks7d || 0}/3</td>
@@ -356,6 +366,16 @@ async function loadUpstreamHealth() {
   } catch (e) {
     listEl.innerHTML = '<div class="empty status-bad">加载失败: ' + e.message + '</div>';
   }
+}
+
+async function resetPriorities() {
+  if (!confirm('将所有 tracker 的优先级重置为 50，并重新启用被优先级规则禁用的 tracker。确定继续？')) return;
+  try {
+    const r = await api('/admin/upstreams/priorities/reset', { method: 'POST' });
+    toast(`已重置 ${r.count || 0} 个 tracker 的优先级`);
+    loadUpstreamHealth();
+    loadTrackers();
+  } catch (e) { toast('重置失败: ' + e.message, false); }
 }
 
 /* ------------------------- 自动更新 Tracker 列表（订阅） ------------------------- */
@@ -439,10 +459,12 @@ async function loadTrackers() {
     const enabledCount = trs.filter(t => t.enabled).length;
     const usedCount = trs.filter(t => t.enabled && t.usedToday).length;
     let html = `<div class="tracker-summary">今日已使用 <b class="status-good">${usedCount}</b> / ${enabledCount} 个已启用的外部 tracker</div>`;
-    html += '<table><thead><tr><th>URL</th><th>备注</th><th>状态</th><th>今日使用</th><th>最后使用</th><th>添加时间</th><th>操作</th></tr></thead><tbody>';
+    html += '<table><thead><tr><th>URL</th><th>优先级</th><th>备注</th><th>状态</th><th>今日使用</th><th>最后使用</th><th>添加时间</th><th>操作</th></tr></thead><tbody>';
     for (const tr of trs) {
       const enabledCls = tr.enabled ? 'badge-ok' : 'badge-bad';
       const enabledTxt = tr.enabled ? '启用' : '禁用';
+      const priority = Number.isFinite(Number(tr.priority)) ? Number(tr.priority) : 50;
+      const prioCls = priority <= 20 ? 'badge-ok' : (priority >= 100 ? 'badge-bad' : 'badge-warn');
       const urlDisplay = tr.url.length > 70 ? tr.url.slice(0, 67) + '...' : tr.url;
       const todayBadge = !tr.enabled
         ? '<span class="badge badge-warn">—</span>'
@@ -453,6 +475,7 @@ async function loadTrackers() {
       const addedStr = tr.addedAt ? new Date(tr.addedAt).toLocaleString() : '-';
       html += `<tr>
         <td><span class="hash" title="${tr.url}">${urlDisplay}</span></td>
+        <td><span class="badge ${prioCls}">${priority}</span></td>
         <td>${tr.note ? escapeHtml(tr.note) : '-'}</td>
         <td><span class="badge ${enabledCls}">${enabledTxt}</span></td>
         <td>${todayBadge}</td>

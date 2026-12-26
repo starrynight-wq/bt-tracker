@@ -14,6 +14,8 @@
 | 📥 **Tracker List URL 批量导入** | 支持从纯文本 Tracker List URL（每行一个 tracker，如 ngosang/trackerslist 的 `trackers_best.txt`）一次性获取并导入；也可手动粘贴多行 URL |
 | 🔄 **Tracker List 自动更新（订阅）** | 配置 Tracker List URL 与更新间隔（默认 24 小时），系统到期自动拉取并合并/替换列表，无需手动导入；面板提供「立即更新」 |
 | 🩺 **上游可用性自动判定** | 按失败次数自动降级/禁用失效上游：1 小时内 5 次无合规响应 → 12 小时不请求；7 天内 3 次 → 30 天不请求；180 天内 3 次 → 停止服务并禁用，180 天后删除 |
+| 🎚️ **上游优先级调度** | 每个 tracker 初始优先级 50（1–100），按优先级从低到高扇出；返回 peer → −3，合法但无 peer → −1，无合规结果 → +2；达到 100 自动禁用 |
+| 🗄️ **Cloudflare D1 存储** | 绑定 `BT_DB` 后，高频数据（torrents/peers、tracker 优先级/健康/使用记录、告警、订阅）全部走 D1，不再受 KV 免费版写入限额约束 |
 | 📋 **Tracker List 导出** | 一键复制已启用 tracker 列表，或导出 `trackers.json` / `trackers.txt` |
 | 🔐 **Dashboard 密码鉴权** | 配置密码后，`/dashboard` 与全部 `/admin/*` 接口使用 HTTP Basic Auth 保护；`/announce`、`/scrape`、`/stats` 保持公开 |
 | 🔔 **用量提醒 (Alerts)** | 可为 `peers` / `torrents` / `announces` / `scrapes` 设定阈值，超过时通过 Webhook 或日志通知 |
@@ -42,6 +44,8 @@ bt-tracker/
 │   ├── tracker-list.js     # 纯文本 Tracker List URL 抓取与解析（批量导入用）
 │   ├── tracker-list-sync.js # Tracker List 订阅：到期判断、自动合并/替换、请求驱动刷新
 │   ├── tracker-health.js    # 上游可用性状态机（暂时/长期不可用、停止服务、删除）
+│   ├── tracker-priority.js  # 上游优先级调度（初始 50，范围 1–100，扇出排序与增减规则）
+│   ├── d1-store.js          # Cloudflare D1 存储后端（高频数据，替代 KV）
 │   ├── server.js           # Node.js HTTP 服务器入口（Replit）
 │   ├── worker.js           # Cloudflare Workers 入口（CLI / Git 部署）
 │   ├── auth.js             # Dashboard/Admin HTTP Basic 鉴权（Workers 与 Node 共用）
@@ -580,6 +584,39 @@ Node/Replit 部署同样按需触发，行为一致；也可用 `POST /admin/tra
 - 处于不可用状态的上游**完全不会进入本轮查询计划**，不再浪费 announce 预算与 Cloudflare 子请求额度。
 - 冷却到期后自动恢复为 `ok` 并在下次 announce 重试；升级计数（7 天/180 天窗口）独立按时间窗口老化。
 - 面板「🩺 上游可用性」区块显示每个异常上游的状态、`1h 失败 / 7d 标记 / 180d 标记` 计数、恢复/删除时间与最近错误类型。
+
+#### 上游优先级调度
+
+实现于 `src/tracker-priority.js`。与健康状态机独立：健康决定「能否请求」，优先级决定「先请求谁」。
+
+| 规则 | 值 |
+|------|-----|
+| 初始优先级 | `50`（范围 `1`–`100`） |
+| 非 tracker 连接 | 固定 `0`，不参与本调度（本项目只调度 tracker） |
+| 扇出顺序 | 优先级**从低到高**（数字越小越先查）；预算不足时高优先级先占用 |
+| 上次返回 peer | `−3` |
+| 合法返回但无 peer（含「稍后再试」的 `failure reason`） | `−1` |
+| 无合规结果（4xx/5xx、超时、不可达、非法响应） | `+2`；**达到 100 时 `enabled=false`** |
+
+- 优先级随 tracker 记录持久化，单次 announce 一次读 + 一次批写（D1/KV 都只写一次）。
+- 旧数据没有 `priority` 字段时按 50 处理，首次评估后落盘。
+- 面板「🩺 上游可用性与优先级」显示每个 tracker 的优先级与档位（高 ≤20 / 正常 21–60 / 低 61–99 / 已禁用 100），并提供「重置优先级」（全部回到 50，并重新启用被优先级规则禁用的 tracker；手动禁用与健康停止的不动）。
+- API：`GET /admin/upstreams/health` 返回 `priority`、`priorityBand`、`byPriorityBand` 以及 `fanOutOrder`（当前可用的扇出顺序预览）；`POST /admin/upstreams/priorities/reset` 重置。
+- 单个 tracker 可用 `PATCH /admin/trackers/<url>` 传 `{ "priority": 30 }` 手动调优（自动钳制到 1–100）。
+
+#### Cloudflare D1 存储（高频数据）
+
+免费版 KV 按 key 计写入（约 1000 次/天），而一次 announce 会改 torrent、tracker 使用记录与健康/优先级状态等多个文档，很容易触顶。D1 免费版约 10 万行写入 / 500 万行读取每天，更适合这类高频数据。
+
+- **启用方式**：创建 D1 并在 Worker/Pages 绑定变量名 `BT_DB`（见 `wrangler.toml` / `wrangler.pages.toml` 注释）。
+- **表结构**：单表 `documents(key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL)`，首次请求自动 `CREATE TABLE IF NOT EXISTS`。
+- **文档布局**（行数极少，热路径仍是 1 读 + 1 写）：
+  - `torrent:<infoHash>` 每个种子一行
+  - `torrent-index` 已知 info_hash 列表
+  - `trackers` 全部上游配置（含优先级/健康/使用时间）
+  - `alerts`、`sync`、`meta:*`
+- **一次性迁移**：检测到 `BT_DB` 后，首次请求自动把 KV 里的 tracker 列表、告警规则、订阅配置复制到 D1 并写 `meta:kv-migrated` 标记（只执行一次）；种子/peer 不迁移，客户端一个 announce 周期内会重新上报。
+- 未绑定 `BT_DB` 时仍使用原 KV 逻辑，行为不变。
 
 #### 提醒规则字段
 

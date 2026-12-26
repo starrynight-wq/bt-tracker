@@ -23,6 +23,16 @@ BT_UPSTREAM_TIMEOUT_MS = "2500"
 #   Dashboard -> Settings -> Environment variables -> BT_DASHBOARD_PASSWORD
 # Optional BT_DASHBOARD_USER (default: admin)
 
+# ---------------------------------------------------------------------------
+# D1 database for HIGH-FREQUENCY data (torrents/peers, tracker usage, priority
+# and health). Bind it in the Pages dashboard (Settings -> Functions -> D1
+# database bindings, variable name BT_DB), or uncomment below for CLI deploys:
+#   npx wrangler d1 create bt-tracker
+# [[d1_databases]]
+# binding = "BT_DB"
+# database_name = "bt-tracker"
+# database_id = "<your-d1-database-id>"
+
 [[kv_namespaces]]
 binding = "BT_TORRENTS"
 id = "72f853bb710140fb9f56cac7d1cc574d"
