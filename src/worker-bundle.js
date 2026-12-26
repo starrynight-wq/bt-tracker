@@ -4332,6 +4332,9 @@ export default {
       minInterval: Number(env.BT_MIN_INTERVAL || ENV_DEFAULT_MIN_INTERVAL),
       trackerId: env.BT_TRACKER_ID || ENV_DEFAULT_TRACKER_ID,
       budgetMs,
+      dailyPruneTieMaxFactor: env.BT_DAILY_PRUNE_TIE_MAX_FACTOR !== undefined
+        ? Number(env.BT_DAILY_PRUNE_TIE_MAX_FACTOR)
+        : undefined,
       adapter: createCloudflareAdapter({
         perRequestTimeoutMs: Number(env.BT_UPSTREAM_TIMEOUT_MS || ENV_DEFAULT_UPSTREAM_TIMEOUT_MS)
       })

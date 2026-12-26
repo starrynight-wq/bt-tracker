@@ -27,6 +27,9 @@ const tracker = new Tracker({
   minInterval: MIN_INTERVAL,
   trackerId: TRACKER_ID,
   budgetMs: ANNOUNCE_BUDGET_MS,
+  dailyPruneTieMaxFactor: process.env.BT_DAILY_PRUNE_TIE_MAX_FACTOR !== undefined
+    ? Number(process.env.BT_DAILY_PRUNE_TIE_MAX_FACTOR)
+    : undefined,
   /* Upstream aggregation adapter for Node/Replit (bounded concurrency,
    * per-request timeouts, udp:// skipped). Same tracker core as Workers. */
   adapter: createNodeAdapter({
