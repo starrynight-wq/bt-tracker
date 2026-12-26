@@ -122,13 +122,12 @@ test('bootstrap: pending upstreams produce 120s interval until cleared, then nor
   assert.deepEqual(torAfter.pendingUpstreams, []);
   assert.equal(torAfter.bootstrapUntil, 0);
 
-  // pending URLs were retried in round 2 and the batch is ordered by priority:
-  // 'a' returned peers in round 1 so its priority improved (50 -> 47), placing it
-  // before the still-50 pending trackers.
+  // pending URLs are retried in round 2. With the updated priority rules
+  // 'a' returned peers -> 1 + 1 = 2, while the still-uncontacted b/c stay at 1,
+  // so the batch is ordered b, c, a (priority ascending).
   assert.equal(round, 2);
-  assert.deepEqual(plans[1], urls, 'all trackers incl. pending are queried; ordering follows priority');
-  assert.ok(plans[1].includes('http://b.example/announce'), 'pending b must be retried');
-  assert.ok(plans[1].includes('http://c.example/announce'), 'pending c must be retried');
+  assert.deepEqual(plans[1], ['http://b.example/announce', 'http://c.example/announce', 'http://a.example/announce'],
+    'all trackers incl. pending are queried; ordering follows priority');
 });
 
 test('bootstrap window expiry drops stale pending upstreams and restores normal interval', async () => {

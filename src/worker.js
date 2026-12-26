@@ -141,6 +141,8 @@ export default {
     }
     if (path === '/dashboard' || path === '/dashboard/' || path === '/dashboard.html') {
       if (!checkDashboardAuth(request, authConfig)) return dashboardUnauthorized();
+      /* First request of a day may well be the dashboard: run the daily prune. */
+      try { await tracker.runDailyPriorityPrune(); } catch (e) { console.error('[tracker] daily priority prune failed', e); }
       return new Response(DASHBOARD_HTML, {
         headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }
       });
@@ -158,6 +160,7 @@ export default {
         /* Lazy availability maintenance: expire cooldowns / delete stopped trackers. */
         tracker.maintainUpstreamHealth().catch(() => {});
       }
+      /* handleRequest() runs the daily 5% priority prune before dispatching. */
       return tracker.handleRequest(request, {
         budgetMs,
         /*
@@ -202,6 +205,18 @@ async function adminHandler(request, tracker, url) {
   }
 
   try {
+    /*
+     * Daily priority checkpoint: the first request of each day (public or
+     * admin, announce or dashboard poll) runs the 5% prune. Idempotent per day
+     * via the persisted priority-daily marker, so this is a single cheap meta
+     * read on every other request.
+     */
+    try {
+      await tracker.runDailyPriorityPrune();
+    } catch (e) {
+      console.error('[tracker] daily priority prune failed', e);
+    }
+
     if (path === '/admin/trackers') {
       if (method === 'GET') return json(await tracker.listTrackers());
       if (method === 'POST') return json(await tracker.addTracker(body && body.url, body && body.enabled !== false, body && body.note));

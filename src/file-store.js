@@ -19,6 +19,7 @@ export class FileStore extends Store {
     this._trackersPath = trackersPath || path.join(process.cwd(), 'data', 'trackers.json');
     this._alertsPath = alertsPath || path.join(process.cwd(), 'data', 'alerts.json');
     this._syncPath = syncPath || path.join(process.cwd(), 'data', 'sync.json');
+    this._metaPath = path.join(path.dirname(this._torrentsPath), 'meta.json');
     this._torrents = new Map();
     this._trackers = new Map();
     this._alerts = new Map();
@@ -88,6 +89,19 @@ export class FileStore extends Store {
         this._syncState = syncRaw;
       } catch (e) { console.error('[tracker] bad sync file', e); }
     }
+
+    this._meta = new Map();
+    const metaRaw = await this._loadFile(this._metaPath);
+    if (metaRaw) {
+      try {
+        const obj = JSON.parse(metaRaw);
+        if (obj && typeof obj === 'object') {
+          for (const [name, raw] of Object.entries(obj)) {
+            if (typeof raw === 'string') this._meta.set(name, raw);
+          }
+        }
+      } catch (e) { console.error('[tracker] bad meta file', e); }
+    }
   }
 
   async getTorrents() {
@@ -148,6 +162,16 @@ export class FileStore extends Store {
     this._scheduleFlush();
   }
 
+  async _readMetaDocument(name) {
+    return this._meta && this._meta.has(name) ? this._meta.get(name) : null;
+  }
+  async _writeMetaDocument(name, raw) {
+    if (!this._meta) this._meta = new Map();
+    this._meta.set(name, raw);
+    this._dirty = true;
+    this._scheduleFlush();
+  }
+
   _scheduleFlush() {
     if (this._flushTimer) return;
     this._flushTimer = setTimeout(() => this.flush(), 1000);
@@ -171,6 +195,11 @@ export class FileStore extends Store {
     await fsp.writeFile(this._alertsPath, JSON.stringify(alertsObj), 'utf8');
     if (this._syncState !== null) {
       await fsp.writeFile(this._syncPath, this._syncState, 'utf8');
+    }
+    if (this._meta && this._meta.size > 0) {
+      const metaObj = {};
+      for (const [name, raw] of this._meta) metaObj[name] = raw;
+      await fsp.writeFile(this._metaPath, JSON.stringify(metaObj), 'utf8');
     }
   }
 

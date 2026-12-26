@@ -68,16 +68,20 @@ import {
   isTrackerAvailable,
   describeHealth,
   recordOutcome,
-  maintainHealth
+  maintainHealth,
+  markLongtermUnavailable
 } from './tracker-health.js';
 import {
   INITIAL_PRIORITY,
   PRIORITY_OUTCOME,
+  DAILY_PRUNE_RATIO,
+  DAILY_PRUNE_TIE_MAX_FACTOR,
   classifyPriorityOutcome,
   applyPriority,
   clampPriority,
   priorityBand,
-  orderByPriority
+  orderByPriority,
+  selectDailyWorst
 } from './tracker-priority.js';
 import {
   fetchTrackerLists,
@@ -333,12 +337,16 @@ function peersToCompact6(peers) {
 export class Tracker {
   constructor({ store, adapter, interval = DEFAULT_INTERVAL,
                minInterval = DEFAULT_MIN_INTERVAL, trackerId = 'bt-tracker',
-               budgetMs = DEFAULT_BUDGET_MS } = {}) {
+               budgetMs = DEFAULT_BUDGET_MS,
+               dailyPruneTieMaxFactor = DAILY_PRUNE_TIE_MAX_FACTOR } = {}) {
     this._store = store;
     this._adapter = adapter || null;
     this._interval = interval;
     this._minInterval = minInterval;
     this._trackerId = trackerId;
+    this._dailyPruneTieMaxFactor = Number.isFinite(Number(dailyPruneTieMaxFactor))
+      ? Math.max(0, Number(dailyPruneTieMaxFactor))
+      : DAILY_PRUNE_TIE_MAX_FACTOR;
     this._budgetMs = Math.min(Math.max(Number(budgetMs) || DEFAULT_BUDGET_MS, MIN_BUDGET_MS), MAX_BUDGET_MS);
     this._stats = { announces: 0, scrapes: 0, errors: 0, startedAt: Date.now() };
     /*
@@ -371,6 +379,16 @@ export class Tracker {
      * destroys any byte >= 0x80 (see src/http-query.js).
      */
     const query = parseRawQuery(req.url);
+
+    /*
+     * Daily priority checkpoint: runs on the first request of each day, before
+     * the announce plan is built, so the new day starts from a clean slate.
+     */
+    try {
+      await this.runDailyPriorityPrune();
+    } catch (e) {
+      console.error('[tracker] daily priority prune failed', e);
+    }
 
     if (path === '/announce' || path === '/announce/') {
       return this.announce(query, options, req);
@@ -985,9 +1003,9 @@ export class Tracker {
   }
   /*
    * Reset priorities in bulk (dashboard "重置优先级"): sets every tracker back
-   * to 50 and re-enables trackers that were disabled by the priority kill
-   * switch (disabledBy === 'priority'). Manually disabled trackers and ones
-   * stopped by the health rules stay disabled; health penalties are untouched.
+   * to INITIAL_PRIORITY (1). It does not change enabled/health state — the old
+   * "disabledBy: priority" kill switch no longer exists, so legacy records that
+   * were disabled by it are re-enabled here once.
    */
   async resetPriorities() {
     const tr = await this._store.getTrackers({ writeEmptyMarker: false });
@@ -1005,6 +1023,117 @@ export class Tracker {
     }
     if (updates.size > 0) await this._store.putTrackers(updates);
     return { ok: true, count: updates.size, reenabled, at: now };
+  }
+
+  /* ----------------------- daily priority pruning ----------------------- */
+
+  /*
+   * Local calendar day label used as the daily checkpoint ("YYYY-MM-DD").
+   * The daily rule is "first request of a day", so the label follows the
+   * runtime's local timezone (UTC on Cloudflare Workers, host timezone on Node).
+   */
+  _dayLabel(now) {
+    const d = new Date(now);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+
+  /*
+   * First request of a new day:
+   *   1. rank yesterday's priorities; the largest 5% (ties at the boundary
+   *      included) become LONG-TERM UNAVAILABLE
+   *   2. reset EVERY tracker's priority to 1
+   *   3. record the day label so this runs once per day
+   *
+   * Only trackers that actually produced a score (priority > 1) take part in
+   * the ranking; a tracker never contacted stays at 1 and is not "worst".
+   *
+   * Called lazily from requests (handleRequest / announce) — no scheduler.
+   */
+  async runDailyPriorityPrune(now = Date.now()) {
+    const day = this._dayLabel(now);
+    const marker = await this._store.getMeta('priority-daily');
+    if (marker && marker.day === day) return null;
+
+    if (!marker) {
+      /*
+       * Very first request ever on this deployment: there is no "yesterday" to
+       * rank yet. Legacy records may still carry priorities from an older
+       * version (e.g. 50); resetting them here prevents the first real prune
+       * from treating them all as "worst" (a giant tie would flag every
+       * tracker). Only the counter reset happens — no tracker is penalised.
+       */
+      const trackers = await this._store.getTrackers({ writeEmptyMarker: false });
+      const updates = new Map();
+      for (const [url, cfg] of trackers) {
+        if (clampPriority(cfg.priority) !== INITIAL_PRIORITY) {
+          updates.set(url, { ...cfg, priority: INITIAL_PRIORITY });
+        }
+      }
+      if (updates.size > 0) await this._store.putTrackers(updates);
+      await this._store.setMeta('priority-daily', { day, at: now, firstRun: true, reset: updates.size });
+      return null;
+    }
+
+    const trackers = await this._store.getTrackers({ writeEmptyMarker: false });
+    const { selected, threshold, k, poolSize, tieCapped } = selectDailyWorst(trackers, {
+      ratio: DAILY_PRUNE_RATIO,
+      tieMaxFactor: this._dailyPruneTieMaxFactor
+    });
+    const selectedSet = new Set(selected.map((s) => s.url));
+
+    const updates = new Map();
+    const pruned = [];
+    const stopped = [];
+    for (const [url, cfg] of trackers) {
+      let next = { ...cfg, priority: INITIAL_PRIORITY };
+      if (selectedSet.has(url)) {
+        const applied = markLongtermUnavailable(cfg.health, now, {
+          reason: `daily priority prune: priority ${cfg.priority} in worst ${(DAILY_PRUNE_RATIO * 100).toFixed(0)}% (threshold ${threshold})`,
+          kind: 'daily_prune',
+          day
+        });
+        next = { ...next, health: applied.health };
+        if (applied.health.state === HEALTH_STATE.STOPPED) {
+          next.enabled = false;
+          next.disabledBy = 'health';
+          stopped.push(url);
+        }
+        pruned.push({ url, priority: clampPriority(cfg.priority) });
+      }
+      updates.set(url, next);
+    }
+
+    if (updates.size > 0) await this._store.putTrackers(updates);
+
+    const summary = {
+      day,
+      at: now,
+      ratio: DAILY_PRUNE_RATIO,
+      poolSize,
+      k,
+      threshold,
+      tieCapped: !!tieCapped,
+      pruned: pruned.length,
+      prunedUrls: pruned.map((p) => p.url),
+      stopped,
+      reset: updates.size
+    };
+    /*
+     * Concurrency: if two isolates handle the first request of the day at the
+     * same moment they both rank the same snapshot; markLongtermUnavailable()
+     * deduplicates by day, and the second run sees every priority already at 1
+     * (empty pool), so the outcome is identical.
+     */
+    await this._store.setMeta('priority-daily', summary);
+    if (pruned.length > 0) {
+      console.warn(`[tracker] daily prune ${day}: ${pruned.length}/${poolSize} tracker(s) -> long-term unavailable (threshold ${threshold}); all priorities reset to ${INITIAL_PRIORITY}`);
+    }
+    return summary;
+  }
+
+  async getDailyPruneState() {
+    const marker = await this._store.getMeta('priority-daily');
+    return marker || null;
   }
   /*
    * List external trackers with their usage status.
@@ -1389,29 +1518,24 @@ export class Tracker {
 
       /*
        * Priority rules:
-       *   returned peers            -> -3
-       *   valid answer without peers-> -1 (includes protocol "retry later")
-       *   no conforming result      -> +2, disable at 100
+       *   returned peers            -> +1
+       *   valid answer without peers-> +2 (includes protocol "retry later")
+       *   no conforming result      -> +5
+       * Priority never disables a tracker; the daily 5% prune handles removals.
        */
       const prio = applyPriority(cfg.priority, priorityOutcome);
 
-      if (!healthChanged && !prio.changed && !prio.disabled) continue;
+      if (!healthChanged && !prio.changed) continue;
 
       const next = { ...cfg, health: nextHealth, priority: prio.priority };
-      /*
-       * "Stopped service" (health rule 3) and priority reaching 100 both
-       * disable the tracker immediately.
-       */
-      if (prio.disabled || (nextHealth && nextHealth.state === HEALTH_STATE.STOPPED)) {
+      /* "Stopped service" (health rule 3) disables the tracker immediately. */
+      if (nextHealth && nextHealth.state === HEALTH_STATE.STOPPED) {
         next.enabled = false;
-        next.disabledBy = prio.disabled ? 'priority' : 'health';
+        next.disabledBy = 'health';
       }
       updates.set(url, next);
       if (healthTransition) {
         transitions.push({ url, transition: healthTransition, state: nextHealth.state });
-      }
-      if (prio.disabled) {
-        transitions.push({ url, transition: 'priority_disabled', priority: prio.priority });
       }
     }
 
@@ -1491,7 +1615,8 @@ export class Tracker {
       acc[it.priorityBand] = (acc[it.priorityBand] || 0) + 1;
       return acc;
     }, {});
-    return { ok: true, count: items.length, byState, byPriorityBand, fanOutOrder, trackers: items };
+    const dailyPrune = await this._store.getMeta('priority-daily');
+    return { ok: true, count: items.length, byState, byPriorityBand, fanOutOrder, dailyPrune, trackers: items };
   }
 
   /* Simple Set<ip:port> de-duplication; local peers keep priority. */

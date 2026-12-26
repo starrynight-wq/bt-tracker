@@ -285,6 +285,23 @@ class Store {
   async _readSyncDocument() { return null; }
   async _writeSyncDocument() { return undefined; }
 
+  /*
+   * Generic small key/value metadata (JSON values), used for low-frequency
+   * bookkeeping such as the daily priority-prune marker. Backends override the
+   * two primitives below.
+   */
+  async getMeta(name) {
+    const raw = await this._readMetaDocument(name);
+    if (!raw) return null;
+    try { return JSON.parse(raw); } catch { return null; }
+  }
+  async setMeta(name, value) {
+    await this._writeMetaDocument(name, JSON.stringify(value));
+    return value;
+  }
+  async _readMetaDocument() { return null; }
+  async _writeMetaDocument() { return undefined; }
+
   /* Usage alerts (optional) */
   async getAlerts() { return new Map(); }
   async putAlert(id, config) { return undefined; }
@@ -311,6 +328,7 @@ class MemoryStore extends Store {
     this._trackers = new Map();
     this._alerts = new Map();
     this._syncState = null;
+    this._meta = new Map();
   }
 
   async getTorrents() {
@@ -345,6 +363,8 @@ class MemoryStore extends Store {
 
   async _readSyncDocument() { return this._syncState; }
   async _writeSyncDocument(raw) { this._syncState = raw; }
+  async _readMetaDocument(name) { return this._meta.has(name) ? this._meta.get(name) : null; }
+  async _writeMetaDocument(name, raw) { this._meta.set(name, raw); }
 }
 
 /* ------------------------------------------------------------------ */
@@ -704,6 +724,17 @@ class KvStore extends Store {
     if (!this._trackersNS) return;
     await this._trackersNS.put(this._syncKey, raw);
   }
+
+  /* Metadata slots: one dedicated KV key each, namespaced under bt:__meta__: . */
+  async _readMetaDocument(name) {
+    if (!this._trackersNS) return null;
+    const raw = await this._trackersNS.get(this._prefix + '__meta__:' + name);
+    return raw === undefined ? null : raw;
+  }
+  async _writeMetaDocument(name, raw) {
+    if (!this._trackersNS) return;
+    await this._trackersNS.put(this._prefix + '__meta__:' + name, raw);
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -794,7 +825,7 @@ class D1Store extends Store {
 
   _key(name) { return this._prefix + name; }
 
-  /* Small metadata slots (used for the one-time KV -> D1 migration marker). */
+  /* Small metadata slots (daily priority prune marker, KV migration marker). */
   async getMeta(name) {
     const raw = await this._get('meta:' + name);
     if (!raw) return null;
@@ -802,6 +833,7 @@ class D1Store extends Store {
   }
   async setMeta(name, value) {
     await this._put('meta:' + name, JSON.stringify(value));
+    return value;
   }
 
   /** Create the table on first use (cached per isolate). */
@@ -1890,6 +1922,12 @@ const DELETE_AFTER_MS = 180 * 24 * 60 * 60 * 1000;        // 180 days
 
 /** Cap stored event timestamps so a tracker record cannot grow without bound. */
 const MAX_STORED_EVENTS = 50;
+/**
+ * Two long-term marks closer together than this are treated as the same event.
+ * Protects the daily 5% prune from double-counting when several isolates handle
+ * the first request of the day concurrently (or an admin re-runs maintenance).
+ */
+const LONGTERM_MARK_DEDUPE_MS = 60 * 60 * 1000;
 
 const HEALTH_STATE = {
   OK: 'ok',
@@ -2084,6 +2122,53 @@ function recordOutcome(prevHealth, outcome, now = Date.now(), detail = {}) {
 }
 
 /**
+ * Force a tracker into LONG-TERM UNAVAILABLE (used by the daily 5% pruning).
+ *
+ * This is a first-class "long-term mark": it lands in `longtermMarks`, so the
+ * rule "3 long-term marks within 180 days -> stopped service" still applies.
+ *
+ * Returns { health, changed, transition }.
+ */
+function markLongtermUnavailable(prevHealth, now = Date.now(), detail = {}) {
+  const health = { ...emptyHealth(), ...(prevHealth || {}) };
+  health.failureTimes = prune(health.failureTimes, now, FAILURE_WINDOW_MS);
+  health.tempMarks = prune(health.tempMarks, now, TEMP_MARK_WINDOW_MS);
+  health.longtermMarks = prune(health.longtermMarks, now, LONGTERM_MARK_WINDOW_MS);
+
+  if (health.state === HEALTH_STATE.STOPPED) {
+    return { health, changed: false, transition: null };
+  }
+
+  const recentMark = health.longtermMarks.reduce((max, t) => (t > max ? t : max), 0);
+  /*
+   * Deduplicate so a daily prune cannot count twice (e.g. several isolates
+   * handling the first request of the day concurrently):
+   *   - when the caller identifies the day, the same day is always a duplicate
+   *     (even if it is just after midnight, shortly after yesterday's prune);
+   *   - otherwise fall back to a one-hour proximity window.
+   */
+  const duplicate = detail.day
+    ? health.lastMarkDay === detail.day
+    : (recentMark > 0 && now - recentMark < LONGTERM_MARK_DEDUPE_MS);
+  if (!duplicate) {
+    health.longtermMarks = prune([...health.longtermMarks, now], now, LONGTERM_MARK_WINDOW_MS);
+    if (detail.day) health.lastMarkDay = detail.day;
+  }
+  health.state = HEALTH_STATE.LONGTERM_UNAVAILABLE;
+  health.unavailableUntil = now + LONGTERM_UNAVAILABLE_MS;
+  if (detail.reason) health.lastError = String(detail.reason).slice(0, 200);
+  health.lastErrorKind = detail.kind || 'daily_prune';
+
+  if (health.longtermMarks.length >= LONGTERM_MARK_THRESHOLD) {
+    health.state = HEALTH_STATE.STOPPED;
+    health.unavailableUntil = now + DELETE_AFTER_MS;
+    health.deleteAfter = now + DELETE_AFTER_MS;
+    return { health, changed: true, transition: 'stopped' };
+  }
+  return { health, changed: true, transition: 'longterm_unavailable' };
+}
+
+/**
  * Maintenance pass over all trackers.
  *
  * - expires cooldowns whose window has passed (state returns to OK so it gets
@@ -2140,38 +2225,57 @@ function maintainHealth(trackers, now = Date.now()) {
 /*
  * Upstream tracker fan-out priority.
  *
- * Product rules:
- *   - every tracker starts at priority 50; valid range 1..100
+ * Product rules (updated):
+ *   - every tracker starts at priority 1; valid range 1..100
  *   - every OTHER connection type has a fixed priority of 0 and is not managed
  *     here (they are not part of the tracker fan-out order)
  *   - on any incoming client connection we fan out to trackers ordered by
  *     priority from LOW to HIGH (lower number = contacted earlier)
- *   - tracker returned peers on the previous attempt:   priority -3
- *   - tracker returned a conforming answer without peers: priority -1
- *   - tracker produced no conforming result (the health-failure set):
- *     priority +2, and when priority reaches 100 the tracker is disabled
+ *   - tracker returned peers on the previous attempt:        priority +1
+ *   - tracker returned a conforming answer without peers:    priority +2
+ *   - tracker produced no conforming result:                 priority +5
+ *   - there is NO automatic disable at 100 any more.
+ *
+ * Daily pruning (replaces the old "disable at 100"):
+ *   On the FIRST request of each day, the trackers whose priority is in the
+ *   largest 5% of yesterday's values are marked LONG-TERM UNAVAILABLE (ties at
+ *   the 5% boundary are included too). Afterwards EVERY tracker's priority is
+ *   reset to 1. See selectDailyWorst().
  *
  * Priority is deliberately separate from the health state machine in
  * tracker-health.js: health decides *whether* a tracker may be contacted at all
  * (cooldowns / stop / delete), priority decides *in which order* the surviving
- * trackers are tried when a single announce cannot cover the whole list.
+ * trackers are tried and which ones get pruned by the daily 5% rule.
  */
 
 /** Priority given to every non-tracker connection (fixed, not managed here). */
 const NON_TRACKER_PRIORITY = 0;
-/** Initial priority for a newly added tracker. */
-const INITIAL_PRIORITY = 50;
+/** Initial priority for a newly added tracker and the value after each daily reset. */
+const INITIAL_PRIORITY = 1;
 const MIN_PRIORITY = 1;
 const MAX_PRIORITY = 100;
 
-/** Deltas applied after one attempt. */
-const PEER_RETURN_DELTA = -3;
-const VALID_NO_PEER_DELTA = -1;
-const INVALID_DELTA = 2;
+/** Deltas applied after one attempt (higher = worse). */
+const PEER_RETURN_DELTA = 1;
+const VALID_NO_PEER_DELTA = 2;
+const INVALID_DELTA = 5;
 const NEUTRAL_DELTA = 0;
 
-/** Priority at which a tracker is disabled automatically. */
-const DISABLE_PRIORITY = MAX_PRIORITY;
+/** Share of the worst trackers pruned on the first request of a new day. */
+const DAILY_PRUNE_RATIO = 0.05;
+/**
+ * Safety valve for the "ties at the boundary are included" rule.
+ *
+ * Priorities are small integers, so on a large tracker list many trackers can
+ * share the same score (e.g. every tracker contacted once has priority 2). A
+ * literal tie-inclusive selection would then mark hundreds of healthy trackers
+ * as long-term unavailable in one day. When the tie group is larger than
+ * k * this factor, we fall back to selecting exactly k trackers (deterministic
+ * tie-break) so a single day can never wipe out a large share of the list.
+ *
+ * Set to 0 to disable the protection and always include every tie.
+ */
+const DAILY_PRUNE_TIE_MAX_FACTOR = 2;
 
 const PRIORITY_OUTCOME = {
   PEERS: 'peers',       // conforming answer that carried peers
@@ -2191,10 +2295,9 @@ function clampPriority(value) {
 /**
  * Classify one upstream batch result for the priority rules.
  *
- * Note the distinction the product owner explicitly asked for:
- *   "returned a valid response without peers" -> -1 (not a failure)
- *   "returned a protocol-level retry/later answer" -> also valid (-1)
- *   only real transport/format failures get +2.
+ *   valid response without peers   -> VALID   (+2)
+ *   protocol-level "retry later"   -> VALID   (+2) — the tracker answered
+ *   transport/web/format failure   -> INVALID (+5)
  */
 function classifyPriorityOutcome(result) {
   if (!result || typeof result !== 'object') return PRIORITY_OUTCOME.NEUTRAL;
@@ -2227,21 +2330,15 @@ function priorityDelta(outcome) {
 /**
  * Apply one attempt to a tracker's priority.
  *
- * Returns { priority, changed, disabled } where `disabled` is true when the
- * tracker just reached DISABLE_PRIORITY and must be switched off.
+ * Returns { priority, changed }. Priorities never disable a tracker any more;
+ * the ceiling is only a clamp so the daily ranking stays bounded.
  */
 function applyPriority(prevPriority, outcome) {
   const current = clampPriority(prevPriority === undefined || prevPriority === null ? INITIAL_PRIORITY : prevPriority);
   const delta = priorityDelta(outcome);
-  if (delta === 0) return { priority: current, changed: false, disabled: false };
-
-  // The ceiling is a kill switch, so do not clamp a would-be-overflow back down.
-  const nextRaw = current + delta;
-  if (nextRaw >= DISABLE_PRIORITY) {
-    return { priority: DISABLE_PRIORITY, changed: nextRaw !== current, disabled: true };
-  }
-  const next = clampPriority(nextRaw);
-  return { priority: next, changed: next !== current, disabled: false };
+  if (delta === 0) return { priority: current, changed: false };
+  const next = clampPriority(current + delta);
+  return { priority: next, changed: next !== current };
 }
 
 /** Lower number = earlier in the fan-out order. */
@@ -2261,13 +2358,61 @@ function orderByPriority(urls, getCfg) {
     .map((entry) => entry.url);
 }
 
-/** Bucket helper for the dashboard. */
+/**
+ * Select the trackers the daily rule turns into LONG-TERM UNAVAILABLE.
+ *
+ * Pool: trackers that actually produced a score, i.e. priority > INITIAL.
+ * Trackers that were never contacted stay at 1 and must never be pruned —
+ * otherwise a day without announces would flag every tracker as worst.
+ *
+ * k = ceil(pool * ratio) — for 1242 evaluated trackers that is 63.
+ * The threshold is the k-th largest priority; every tracker with a priority
+ * >= threshold is selected, so ties at the 5% boundary are included.
+ *
+ * Safety valve: if the tie group would exceed k * DAILY_PRUNE_TIE_MAX_FACTOR,
+ * only the top k are selected (deterministic fallback). Without this, a large
+ * list where most trackers share the same integer score would flag most of the
+ * list as worst on the very first day.
+ *
+ * Returns { selected: [{url, priority}], threshold, k, poolSize, tieCapped }.
+ */
+function selectDailyWorst(trackers, {
+  ratio = DAILY_PRUNE_RATIO,
+  tieMaxFactor = DAILY_PRUNE_TIE_MAX_FACTOR
+} = {}) {
+  const pool = [];
+  for (const [url, cfg] of trackers) {
+    if (!cfg) continue;
+    const priority = clampPriority(cfg.priority);
+    if (priority <= INITIAL_PRIORITY) continue; // never contacted -> keep
+    pool.push({ url, priority });
+  }
+  if (pool.length === 0) return { selected: [], threshold: 0, k: 0, poolSize: 0, tieCapped: false };
+
+  pool.sort((a, b) => (b.priority - a.priority) || (a.url < b.url ? -1 : a.url > b.url ? 1 : 0));
+  const k = Math.max(1, Math.ceil(pool.length * ratio));
+  const threshold = pool[Math.min(k, pool.length) - 1].priority;
+  const tied = pool.filter((p) => p.priority >= threshold);
+
+  const cap = tieMaxFactor > 0 ? Math.max(k, Math.ceil(k * tieMaxFactor)) : Number.POSITIVE_INFINITY;
+  if (tied.length > cap) {
+    /*
+     * Huge tie group: keep the literal "worst k" (already sorted by priority
+     * desc, then URL for determinism). Better to prune 5% than to prune 50% of
+     * a healthy list just because every score is identical.
+     */
+    return { selected: pool.slice(0, k), threshold, k, poolSize: pool.length, tieCapped: true };
+  }
+  return { selected: tied, threshold, k, poolSize: pool.length, tieCapped: false };
+}
+
+/** Bucket helper for the dashboard (1 = best, 100 = worst). */
 function priorityBand(priority) {
   const p = clampPriority(priority);
-  if (p <= 20) return 'high';
-  if (p <= 60) return 'normal';
+  if (p <= 10) return 'high';
+  if (p <= 40) return 'normal';
   if (p < MAX_PRIORITY) return 'low';
-  return 'disabled';
+  return 'max';
 }
 
 
@@ -2571,12 +2716,16 @@ function peersToCompact6(peers) {
 class Tracker {
   constructor({ store, adapter, interval = DEFAULT_INTERVAL,
                minInterval = DEFAULT_MIN_INTERVAL, trackerId = 'bt-tracker',
-               budgetMs = DEFAULT_BUDGET_MS } = {}) {
+               budgetMs = DEFAULT_BUDGET_MS,
+               dailyPruneTieMaxFactor = DAILY_PRUNE_TIE_MAX_FACTOR } = {}) {
     this._store = store;
     this._adapter = adapter || null;
     this._interval = interval;
     this._minInterval = minInterval;
     this._trackerId = trackerId;
+    this._dailyPruneTieMaxFactor = Number.isFinite(Number(dailyPruneTieMaxFactor))
+      ? Math.max(0, Number(dailyPruneTieMaxFactor))
+      : DAILY_PRUNE_TIE_MAX_FACTOR;
     this._budgetMs = Math.min(Math.max(Number(budgetMs) || DEFAULT_BUDGET_MS, MIN_BUDGET_MS), MAX_BUDGET_MS);
     this._stats = { announces: 0, scrapes: 0, errors: 0, startedAt: Date.now() };
     /*
@@ -2609,6 +2758,16 @@ class Tracker {
      * destroys any byte >= 0x80 (see src/http-query.js).
      */
     const query = parseRawQuery(req.url);
+
+    /*
+     * Daily priority checkpoint: runs on the first request of each day, before
+     * the announce plan is built, so the new day starts from a clean slate.
+     */
+    try {
+      await this.runDailyPriorityPrune();
+    } catch (e) {
+      console.error('[tracker] daily priority prune failed', e);
+    }
 
     if (path === '/announce' || path === '/announce/') {
       return this.announce(query, options, req);
@@ -3223,9 +3382,9 @@ class Tracker {
   }
   /*
    * Reset priorities in bulk (dashboard "重置优先级"): sets every tracker back
-   * to 50 and re-enables trackers that were disabled by the priority kill
-   * switch (disabledBy === 'priority'). Manually disabled trackers and ones
-   * stopped by the health rules stay disabled; health penalties are untouched.
+   * to INITIAL_PRIORITY (1). It does not change enabled/health state — the old
+   * "disabledBy: priority" kill switch no longer exists, so legacy records that
+   * were disabled by it are re-enabled here once.
    */
   async resetPriorities() {
     const tr = await this._store.getTrackers({ writeEmptyMarker: false });
@@ -3243,6 +3402,117 @@ class Tracker {
     }
     if (updates.size > 0) await this._store.putTrackers(updates);
     return { ok: true, count: updates.size, reenabled, at: now };
+  }
+
+  /* ----------------------- daily priority pruning ----------------------- */
+
+  /*
+   * Local calendar day label used as the daily checkpoint ("YYYY-MM-DD").
+   * The daily rule is "first request of a day", so the label follows the
+   * runtime's local timezone (UTC on Cloudflare Workers, host timezone on Node).
+   */
+  _dayLabel(now) {
+    const d = new Date(now);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  }
+
+  /*
+   * First request of a new day:
+   *   1. rank yesterday's priorities; the largest 5% (ties at the boundary
+   *      included) become LONG-TERM UNAVAILABLE
+   *   2. reset EVERY tracker's priority to 1
+   *   3. record the day label so this runs once per day
+   *
+   * Only trackers that actually produced a score (priority > 1) take part in
+   * the ranking; a tracker never contacted stays at 1 and is not "worst".
+   *
+   * Called lazily from requests (handleRequest / announce) — no scheduler.
+   */
+  async runDailyPriorityPrune(now = Date.now()) {
+    const day = this._dayLabel(now);
+    const marker = await this._store.getMeta('priority-daily');
+    if (marker && marker.day === day) return null;
+
+    if (!marker) {
+      /*
+       * Very first request ever on this deployment: there is no "yesterday" to
+       * rank yet. Legacy records may still carry priorities from an older
+       * version (e.g. 50); resetting them here prevents the first real prune
+       * from treating them all as "worst" (a giant tie would flag every
+       * tracker). Only the counter reset happens — no tracker is penalised.
+       */
+      const trackers = await this._store.getTrackers({ writeEmptyMarker: false });
+      const updates = new Map();
+      for (const [url, cfg] of trackers) {
+        if (clampPriority(cfg.priority) !== INITIAL_PRIORITY) {
+          updates.set(url, { ...cfg, priority: INITIAL_PRIORITY });
+        }
+      }
+      if (updates.size > 0) await this._store.putTrackers(updates);
+      await this._store.setMeta('priority-daily', { day, at: now, firstRun: true, reset: updates.size });
+      return null;
+    }
+
+    const trackers = await this._store.getTrackers({ writeEmptyMarker: false });
+    const { selected, threshold, k, poolSize, tieCapped } = selectDailyWorst(trackers, {
+      ratio: DAILY_PRUNE_RATIO,
+      tieMaxFactor: this._dailyPruneTieMaxFactor
+    });
+    const selectedSet = new Set(selected.map((s) => s.url));
+
+    const updates = new Map();
+    const pruned = [];
+    const stopped = [];
+    for (const [url, cfg] of trackers) {
+      let next = { ...cfg, priority: INITIAL_PRIORITY };
+      if (selectedSet.has(url)) {
+        const applied = markLongtermUnavailable(cfg.health, now, {
+          reason: `daily priority prune: priority ${cfg.priority} in worst ${(DAILY_PRUNE_RATIO * 100).toFixed(0)}% (threshold ${threshold})`,
+          kind: 'daily_prune',
+          day
+        });
+        next = { ...next, health: applied.health };
+        if (applied.health.state === HEALTH_STATE.STOPPED) {
+          next.enabled = false;
+          next.disabledBy = 'health';
+          stopped.push(url);
+        }
+        pruned.push({ url, priority: clampPriority(cfg.priority) });
+      }
+      updates.set(url, next);
+    }
+
+    if (updates.size > 0) await this._store.putTrackers(updates);
+
+    const summary = {
+      day,
+      at: now,
+      ratio: DAILY_PRUNE_RATIO,
+      poolSize,
+      k,
+      threshold,
+      tieCapped: !!tieCapped,
+      pruned: pruned.length,
+      prunedUrls: pruned.map((p) => p.url),
+      stopped,
+      reset: updates.size
+    };
+    /*
+     * Concurrency: if two isolates handle the first request of the day at the
+     * same moment they both rank the same snapshot; markLongtermUnavailable()
+     * deduplicates by day, and the second run sees every priority already at 1
+     * (empty pool), so the outcome is identical.
+     */
+    await this._store.setMeta('priority-daily', summary);
+    if (pruned.length > 0) {
+      console.warn(`[tracker] daily prune ${day}: ${pruned.length}/${poolSize} tracker(s) -> long-term unavailable (threshold ${threshold}); all priorities reset to ${INITIAL_PRIORITY}`);
+    }
+    return summary;
+  }
+
+  async getDailyPruneState() {
+    const marker = await this._store.getMeta('priority-daily');
+    return marker || null;
   }
   /*
    * List external trackers with their usage status.
@@ -3627,29 +3897,24 @@ class Tracker {
 
       /*
        * Priority rules:
-       *   returned peers            -> -3
-       *   valid answer without peers-> -1 (includes protocol "retry later")
-       *   no conforming result      -> +2, disable at 100
+       *   returned peers            -> +1
+       *   valid answer without peers-> +2 (includes protocol "retry later")
+       *   no conforming result      -> +5
+       * Priority never disables a tracker; the daily 5% prune handles removals.
        */
       const prio = applyPriority(cfg.priority, priorityOutcome);
 
-      if (!healthChanged && !prio.changed && !prio.disabled) continue;
+      if (!healthChanged && !prio.changed) continue;
 
       const next = { ...cfg, health: nextHealth, priority: prio.priority };
-      /*
-       * "Stopped service" (health rule 3) and priority reaching 100 both
-       * disable the tracker immediately.
-       */
-      if (prio.disabled || (nextHealth && nextHealth.state === HEALTH_STATE.STOPPED)) {
+      /* "Stopped service" (health rule 3) disables the tracker immediately. */
+      if (nextHealth && nextHealth.state === HEALTH_STATE.STOPPED) {
         next.enabled = false;
-        next.disabledBy = prio.disabled ? 'priority' : 'health';
+        next.disabledBy = 'health';
       }
       updates.set(url, next);
       if (healthTransition) {
         transitions.push({ url, transition: healthTransition, state: nextHealth.state });
-      }
-      if (prio.disabled) {
-        transitions.push({ url, transition: 'priority_disabled', priority: prio.priority });
       }
     }
 
@@ -3729,7 +3994,8 @@ class Tracker {
       acc[it.priorityBand] = (acc[it.priorityBand] || 0) + 1;
       return acc;
     }, {});
-    return { ok: true, count: items.length, byState, byPriorityBand, fanOutOrder, trackers: items };
+    const dailyPrune = await this._store.getMeta('priority-daily');
+    return { ok: true, count: items.length, byState, byPriorityBand, fanOutOrder, dailyPrune, trackers: items };
   }
 
   /* Simple Set<ip:port> de-duplication; local peers keep priority. */
@@ -4081,6 +4347,8 @@ export default {
     }
     if (path === '/dashboard' || path === '/dashboard/' || path === '/dashboard.html') {
       if (!checkDashboardAuth(request, authConfig)) return dashboardUnauthorized();
+      /* First request of a day may well be the dashboard: run the daily prune. */
+      try { await tracker.runDailyPriorityPrune(); } catch (e) { console.error('[tracker] daily priority prune failed', e); }
       return new Response(DASHBOARD_HTML, {
         headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }
       });
@@ -4098,6 +4366,7 @@ export default {
         /* Lazy availability maintenance: expire cooldowns / delete stopped trackers. */
         tracker.maintainUpstreamHealth().catch(() => {});
       }
+      /* handleRequest() runs the daily 5% priority prune before dispatching. */
       return tracker.handleRequest(request, {
         budgetMs,
         /*
@@ -4142,6 +4411,18 @@ async function adminHandler(request, tracker, url) {
   }
 
   try {
+    /*
+     * Daily priority checkpoint: the first request of each day (public or
+     * admin, announce or dashboard poll) runs the 5% prune. Idempotent per day
+     * via the persisted priority-daily marker, so this is a single cheap meta
+     * read on every other request.
+     */
+    try {
+      await tracker.runDailyPriorityPrune();
+    } catch (e) {
+      console.error('[tracker] daily priority prune failed', e);
+    }
+
     if (path === '/admin/trackers') {
       if (method === 'GET') return json(await tracker.listTrackers());
       if (method === 'POST') return json(await tracker.addTracker(body && body.url, body && body.enabled !== false, body && body.note));
@@ -4276,4 +4557,4 @@ async function adminHandler(request, tracker, url) {
 
 /* ============================ dashboard-html.js (generated) ============================ */
 
-const DASHBOARD_HTML = "<!DOCTYPE html>\r\n<html lang=\"zh-CN\">\r\n<head>\r\n<meta charset=\"UTF-8\">\r\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\r\n<title>BT Tracker 管理面板</title>\r\n<style>\r\n  * { box-sizing: border-box; margin: 0; padding: 0; }\r\n  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, 'Noto Sans SC', sans-serif; background: #f5f7fa; color: #1f2937; line-height: 1.5; }\r\n  .container { max-width: 1200px; margin: 0 auto; padding: 24px; }\r\n  header { display: flex; align-items: center; gap: 16px; margin-bottom: 24px; padding-bottom: 16px; border-bottom: 1px solid #e5e7eb; }\r\n  .logo { font-size: 20px; font-weight: 700; color: #2563eb; letter-spacing: -0.5px; }\r\n  .tagline { color: #6b7280; font-size: 14px; }\r\n  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; margin-bottom: 24px; }\r\n  .card { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 20px; box-shadow: 0 1px 3px rgba(0,0,0,0.04); }\r\n  .card h3 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.05em; color: #6b7280; margin-bottom: 10px; }\r\n  .big { font-size: 34px; font-weight: 700; color: #111827; }\r\n  .muted { color: #6b7280; font-size: 14px; }\r\n  .badge { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; }\r\n  .badge-ok { background: #dcfce7; color: #166534; }\r\n  .badge-warn { background: #fef3c7; color: #92400e; }\r\n  .badge-bad { background: #fee2e2; color: #991b1b; }\r\n  .section { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 20px; margin-bottom: 24px; box-shadow: 0 1px 3px rgba(0,0,0,0.04); }\r\n  .section-title { font-size: 16px; font-weight: 700; margin-bottom: 16px; display: flex; align-items: center; gap: 8px; }\r\n  table { width: 100%; border-collapse: collapse; font-size: 14px; }\r\n  th, td { padding: 10px 8px; text-align: left; border-bottom: 1px solid #f3f4f6; }\r\n  th { font-weight: 600; color: #374151; font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; }\r\n  tr:hover { background: #f9fafb; }\r\n  .btn { display: inline-flex; align-items: center; gap: 6px; padding: 6px 14px; border: 1px solid #e5e7eb; background: #fff; color: #111827; border-radius: 8px; font-size: 13px; cursor: pointer; transition: all 0.15s; }\r\n  .btn:hover { border-color: #2563eb; color: #2563eb; background: #f0f7ff; }\r\n  .btn-primary { background: #2563eb; color: #fff; border-color: #2563eb; }\r\n  .btn-primary:hover { background: #1d4ed8; }\r\n  .btn-danger { background: #fee2e2; color: #991b1b; border-color: #fecaca; }\r\n  .btn-danger:hover { background: #fecaca; color: #991b1b; }\r\n  .btn-sm { padding: 4px 10px; font-size: 12px; }\r\n  .form-row { display: grid; grid-template-columns: 1fr 1fr auto; gap: 10px; align-items: end; margin-bottom: 12px; }\r\n  input, select { padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 8px; font-size: 13px; width: 100%; background: #fff; }\r\n  input:focus, select:focus { outline: 2px solid #2563eb; border-color: #2563eb; }\r\n  label { font-size: 12px; color: #6b7280; display: block; margin-bottom: 4px; }\r\n  .switch { position: relative; display: inline-block; width: 44px; height: 24px; }\r\n  .switch input { opacity: 0; width: 0; height: 0; position: absolute; }\r\n  .slider { position: absolute; cursor: pointer; top: 0; left: 0; right: 0; bottom: 0; background: #ccc; transition: .2s; border-radius: 24px; }\r\n  .slider:before { position: absolute; content: \"\"; height: 18px; width: 18px; left: 3px; bottom: 3px; background: #fff; transition: .2s; border-radius: 50%; }\r\n  input:checked + .slider { background: #2563eb; }\r\n  input:checked + .slider:before { transform: translateX(20px); }\r\n  .empty { color: #9ca3af; font-size: 14px; text-align: center; padding: 30px; }\r\n  .status-good { color: #166534; }\r\n  .status-bad { color: #991b1b; }\r\n  .tracker-summary { font-size: 13px; color: #6b7280; margin-bottom: 10px; }\r\n  .tracker-summary b { font-size: 14px; }\r\n  .refresh-btn { margin-left: auto; }\r\n  .hash { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: #4b5563; word-break: break-all; max-width: 160px; }\r\n  .alert-row { display: flex; align-items: center; gap: 10px; padding: 10px 0; border-bottom: 1px solid #f3f4f6; }\r\n  .alert-row:last-child { border-bottom: none; }\r\n  .toast { position: fixed; bottom: 24px; right: 24px; background: #111827; color: #fff; padding: 10px 16px; border-radius: 8px; font-size: 13px; display: none; z-index: 50; }\r\n  .toast.show { display: block; }\r\n  .modal { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.4); z-index: 100; align-items: center; justify-content: center; }\r\n  .modal.show { display: flex; }\r\n  .modal-content { background: #fff; border-radius: 12px; padding: 24px; width: 420px; max-width: 90vw; box-shadow: 0 20px 25px -5px rgba(0,0,0,0.1); }\r\n  .modal h4 { font-size: 16px; margin-bottom: 16px; }\r\n  .modal .form-row { margin-bottom: 0; }\r\n  .kv-badge { font-family: ui-monospace, monospace; font-size: 11px; background: #f3f4f6; padding: 2px 6px; border-radius: 6px; color: #374151; }\r\n  .truncated { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\r\n  .loading { color: #6b7280; font-size: 13px; }\r\n  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }\r\n  .bulk-box { display: none; border: 1px dashed #d1d5db; border-radius: 10px; padding: 12px; margin-bottom: 14px; background: #fafafa; }\r\n  .bulk-box.show { display: block; }\r\n  .bulk-box textarea { width: 100%; min-height: 110px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 8px; margin-bottom: 8px; resize: vertical; }\r\n  .bulk-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }\r\n  .bulk-hint { font-size: 12px; color: #6b7280; margin-bottom: 8px; }\r\n  /* 表格在窄屏时可横向滚动 */\r\n  #trackerList, #trackerTodayList, #torrentList, #alertList { overflow-x: auto; -webkit-overflow-scrolling: touch; }\r\n  #trackerList table, #trackerTodayList table, #torrentList table, #alertList table { min-width: 100%; }\r\n  @media (max-width: 720px) {\r\n    .container { padding: 12px; }\r\n    header { flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }\r\n    .section, .card { padding: 14px; border-radius: 10px; }\r\n    .grid { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }\r\n    .big { font-size: 26px; }\r\n    table { font-size: 12px; }\r\n    th, td { padding: 8px 6px; }\r\n    .form-row { grid-template-columns: 1fr; align-items: stretch; }\r\n    .hash { max-width: 120px; }\r\n    #trackerList table, #trackerTodayList table { min-width: 640px; }\r\n    #torrentList table { min-width: 560px; }\r\n  }\r\n</style>\r\n</head>\r\n<body>\r\n\r\n<div class=\"container\">\r\n  <header>\r\n    <div class=\"logo\">🌐 BT Tracker</div>\r\n    <div class=\"tagline\">BitTorrent Tracker 管理面板 &bull; 外部 Tracker 聚合 &bull; 用量提醒</div>\r\n  </header>\r\n\r\n  <!-- 统计卡片 -->\r\n  <div class=\"grid\">\r\n    <div class=\"card\">\r\n      <h3>种子总数</h3>\r\n      <div class=\"big\" id=\"statTorrents\">-</div>\r\n      <div class=\"muted\">活跃 / 归档</div>\r\n    </div>\r\n    <div class=\"card\">\r\n      <h3>Peer 总数</h3>\r\n      <div class=\"big\" id=\"statPeers\">-</div>\r\n      <div class=\"muted\">种子 + 下载者</div>\r\n    </div>\r\n    <div class=\"card\">\r\n      <h3>上报次数</h3>\r\n      <div class=\"big\" id=\"statAnnounces\">-</div>\r\n      <div class=\"muted\">累计 announce</div>\r\n    </div>\r\n    <div class=\"card\">\r\n      <h3>抓取次数</h3>\r\n      <div class=\"big\" id=\"statScrapes\">-</div>\r\n      <div class=\"muted\">累计 scrape</div>\r\n    </div>\r\n    <div class=\"card\">\r\n      <h3>外部 Tracker</h3>\r\n      <div class=\"big\" id=\"statTrackers\">-</div>\r\n      <div class=\"muted\">已启用 / 已禁用</div>\r\n    </div>\r\n    <div class=\"card\">\r\n      <h3>运行时间</h3>\r\n      <div class=\"big\" id=\"statUptime\">-</div>\r\n      <div class=\"muted\">自启动以来</div>\r\n    </div>\r\n  </div>\r\n\r\n  <!-- 今日使用的外部 Tracker（自动刷新） -->\r\n  <section class=\"section\">\r\n    <div class=\"section-title\" style=\"justify-content:space-between;\">\r\n      <span>📅 今日使用的外部 Tracker</span>\r\n      <span class=\"muted\" id=\"trackerTodayUpdated\" style=\"font-size:12px;\"></span>\r\n    </div>\r\n    <p class=\"muted\" style=\"margin-bottom:12px;\">只显示今天成功使用过的外部 tracker，列表每 30 秒自动刷新。</p>\r\n    <div id=\"trackerTodayList\" class=\"loading\">加载中...</div>\r\n  </section>\r\n\r\n  <!-- 上游可用性状态 -->\r\n  <section class=\"section\">\r\n    <div class=\"section-title\" style=\"justify-content:space-between;\">\r\n      <span>🩺 上游可用性与优先级</span>\r\n      <span style=\"display:flex; gap:8px;\">\r\n        <button class=\"btn btn-sm\" onclick=\"loadUpstreamHealth()\">刷新</button>\r\n        <button class=\"btn btn-sm\" onclick=\"resetPriorities()\">重置优先级</button>\r\n      </span>\r\n    </div>\r\n    <p class=\"muted\" style=\"margin-bottom:12px;\">\r\n      自动判定规则：1 小时内连续 5 次无合规响应 → 暂时不可用（12 小时不请求）；\r\n      7 天内 3 次暂时不可用 → 长期不可用（30 天不请求）；\r\n      180 天内 3 次长期不可用 → 停止服务（禁用，180 天后删除）。\r\n      <br>「无合规响应」包括 4xx/5xx、超时、无法解析、不可达；<b>不</b>包括「返回合法但无 peer」或「要求稍后再试」。\r\n      <br><b>优先级</b>：每个 tracker 初始 50（范围 1–100），每次客户端请求按优先级<b>从低到高</b>扇出；\r\n      返回 peer → −3，合法但无 peer → −1，无合规结果 → +2；<b>达到 100 自动禁用</b>。\r\n      「除 tracker 外的所有连接优先级固定为 0」，不参与此处调度。\r\n    </p>\r\n    <div id=\"upstreamHealthSummary\" class=\"bulk-hint\"></div>\r\n    <div id=\"upstreamHealthList\" class=\"loading\">加载中...</div>\r\n  </section>\r\n\r\n  <!-- 自动更新 Tracker 列表（订阅） -->\r\n  <section class=\"section\">\r\n    <div class=\"section-title\">🔄 自动更新 Tracker 列表</div>\r\n    <p class=\"muted\" style=\"margin-bottom:12px;\">\r\n      配置纯文本 Tracker List URL（每行一个 tracker，例如\r\n      <code>https://cdn.jsdelivr.net/gh/ngosang/trackerslist@master/trackers_best.txt</code>），\r\n      系统会按周期自动拉取并更新列表，无需手动导入。\r\n    </p>\r\n\r\n    <div class=\"form-row\" style=\"grid-template-columns: 1fr auto; margin-bottom:10px;\">\r\n      <label style=\"grid-column:1 / -1; margin-bottom:0;\">\r\n        <input type=\"checkbox\" id=\"syncEnabled\" style=\"width:auto; margin-right:6px;\">\r\n        启用自动更新（每天/每 N 小时自动拉取）\r\n      </label>\r\n    </div>\r\n    <div class=\"bulk-hint\">Tracker List URL（可多行，每行一个）</div>\r\n    <textarea id=\"syncUrls\" placeholder=\"https://cdn.jsdelivr.net/gh/ngosang/trackerslist@master/trackers_best.txt\"></textarea>\r\n    <div class=\"form-row\" style=\"grid-template-columns: 160px 200px auto; margin-bottom:10px;\">\r\n      <div>\r\n        <label>更新间隔（小时）</label>\r\n        <input type=\"number\" id=\"syncIntervalHours\" min=\"1\" max=\"720\" value=\"24\">\r\n      </div>\r\n      <div>\r\n        <label>更新方式</label>\r\n        <select id=\"syncMode\">\r\n          <option value=\"merge\">合并到现有列表</option>\r\n          <option value=\"replace\">替换订阅添加的 Tracker</option>\r\n        </select>\r\n      </div>\r\n      <div style=\"display:flex; gap:8px; align-items:flex-end;\">\r\n        <button class=\"btn btn-primary btn-sm\" onclick=\"saveSyncConfig()\">保存</button>\r\n        <button class=\"btn btn-sm\" onclick=\"refreshSyncNow()\">立即更新</button>\r\n      </div>\r\n    </div>\r\n    <div id=\"syncStatus\" class=\"bulk-hint\"></div>\r\n  </section>\r\n\r\n  <!-- 外部 Tracker 管理 -->\r\n  <section class=\"section\">\r\n    <div class=\"section-title\">🔗 外部 Tracker 管理</div>\r\n\r\n    <div class=\"toolbar\">\r\n      <button class=\"btn btn-sm\" onclick=\"toggleBulkImport()\">📥 批量导入</button>\r\n      <button class=\"btn btn-sm\" onclick=\"showTrackerList()\">📋 导出 / 复制 Tracker List</button>\r\n    </div>\r\n\r\n    <div id=\"bulkImportBox\" class=\"bulk-box\">\r\n      <div class=\"bulk-hint\">方式一：从 Tracker List URL 获取纯文本列表并导入（每行一个 URL），例如\r\n        <code>https://cdn.jsdelivr.net/gh/ngosang/trackerslist@master/trackers_best.txt</code>\r\n      </div>\r\n      <div class=\"form-row\" style=\"grid-template-columns: 1fr auto; margin-bottom:14px;\">\r\n        <input type=\"text\" id=\"trackerListUrlInput\" placeholder=\"https://.../trackers_best.txt\">\r\n        <button class=\"btn btn-primary btn-sm\" onclick=\"importTrackersFromUrl()\">从 URL 导入</button>\r\n      </div>\r\n      <div class=\"bulk-hint\">方式二：手动粘贴，每行一个 tracker URL（http/https），可写 <code>URL | 备注</code>；以 # 开头的行会被忽略。</div>\r\n      <textarea id=\"bulkImportText\" placeholder=\"http://tracker1.example.com:6969/announce&#10;http://tracker2.example.com:6969/announce | 备用上游\"></textarea>\r\n      <div class=\"bulk-actions\">\r\n        <button class=\"btn btn-primary btn-sm\" onclick=\"importTrackers()\">导入粘贴内容</button>\r\n        <button class=\"btn btn-sm\" onclick=\"toggleBulkImport()\">取消</button>\r\n      </div>\r\n    </div>\r\n\r\n    <div id=\"trackerListBox\" class=\"bulk-box\">\r\n      <div class=\"bulk-hint\">当前已启用的 tracker 列表（导出/复制，不是从远程获取），每行一个 URL，可直接复制给 BitTorrent 客户端或下载 JSON。</div>\r\n      <textarea id=\"trackerListText\" readonly></textarea>\r\n      <div class=\"bulk-actions\">\r\n        <button class=\"btn btn-primary btn-sm\" onclick=\"copyTrackerList()\">复制列表</button>\r\n        <button class=\"btn btn-sm\" onclick=\"downloadTrackerList()\">下载 JSON</button>\r\n        <button class=\"btn btn-sm\" onclick=\"showTrackerList()\">刷新</button>\r\n        <button class=\"btn btn-sm\" onclick=\"toggleTrackerListBox()\">关闭</button>\r\n      </div>\r\n    </div>\r\n\r\n    <div class=\"form-row\" style=\"margin-bottom:16px;\">\r\n      <input type=\"text\" id=\"trackerUrl\" placeholder=\"http://tracker.example.com:6969/announce\">\r\n      <input type=\"text\" id=\"trackerNote\" placeholder=\"备注（可选）\">\r\n      <button class=\"btn btn-primary\" onclick=\"addTracker()\">添加</button>\r\n    </div>\r\n    <div id=\"trackerList\" class=\"loading\">加载中...</div>\r\n  </section>\r\n\r\n  <!-- 用量提醒 -->\r\n  <section class=\"section\">\r\n    <div class=\"section-title\">🔔 用量提醒 (Alerts)</div>\r\n    <p class=\"muted\" style=\"margin-bottom:12px;\">当指标超过阈值时触发通知（Webhook 或日志）。</p>\r\n    <div class=\"form-row\" style=\"margin-bottom:16px;\">\r\n      <input type=\"text\" id=\"alertId\" placeholder=\"提醒 ID（如 peers-high）\">\r\n      <select id=\"alertMetric\">\r\n        <option value=\"peers\">Peer 数量</option>\r\n        <option value=\"torrents\">种子数量</option>\r\n        <option value=\"announces\">上报次数</option>\r\n        <option value=\"scrapes\">抓取次数</option>\r\n      </select>\r\n      <input type=\"number\" id=\"alertThreshold\" placeholder=\"阈值\">\r\n      <select id=\"alertComparison\">\r\n        <option value=\"gt\">大于</option>\r\n        <option value=\"gte\">大于等于</option>\r\n        <option value=\"lt\">小于</option>\r\n        <option value=\"lte\">小于等于</option>\r\n        <option value=\"eq\">等于</option>\r\n      </select>\r\n      <input type=\"text\" id=\"alertWebhook\" placeholder=\"Webhook URL（可选）\">\r\n      <button class=\"btn btn-primary\" onclick=\"addAlert()\">添加提醒</button>\r\n    </div>\r\n    <div id=\"alertList\" class=\"loading\">加载中...</div>\r\n  </section>\r\n\r\n  <!-- 种子列表 -->\r\n  <section class=\"section\">\r\n    <div class=\"section-title\" style=\"justify-content:space-between;\">\r\n      <span>📦 种子列表</span>\r\n      <button class=\"btn btn-sm\" onclick=\"loadTorrents()\">刷新</button>\r\n    </div>\r\n    <div id=\"torrentList\" class=\"loading\">加载中...</div>\r\n  </section>\r\n\r\n  <div id=\"toast\" class=\"toast\"></div>\r\n</div>\r\n\r\n<script>\r\nconst BASE = ''; // 同域\r\n\r\nfunction toast(msg, ok = true) {\r\n  const t = document.getElementById('toast');\r\n  t.textContent = msg;\r\n  t.className = 'toast show' + (ok ? '' : ' toast-bad');\r\n  setTimeout(() => t.className = 'toast', 2500);\r\n}\r\n\r\nasync function api(path, opts = {}) {\r\n  const res = await fetch(path, {\r\n    headers: { 'Content-Type': 'application/json', ...opts.headers },\r\n    ...opts\r\n  });\r\n  const data = await res.json().catch(() => null);\r\n  if (!res.ok) throw new Error((data && data.error) || ('HTTP ' + res.status));\r\n  return data;\r\n}\r\n\r\nasync function loadStats() {\r\n  try {\r\n    const s = await api('/stats');\r\n    document.getElementById('statTorrents').textContent = s.torrents ?? 0;\r\n    document.getElementById('statPeers').textContent = s.peers ?? 0;\r\n    document.getElementById('statAnnounces').textContent = s.stats?.announces ?? 0;\r\n    document.getElementById('statScrapes').textContent = s.stats?.scrapes ?? 0;\r\n    document.getElementById('statTrackers').textContent = s.trackers ?? 0;\r\n    const ms = s.uptime ?? 0;\r\n    const h = Math.floor(ms / 3600000);\r\n    const m = Math.floor((ms % 3600000) / 60000);\r\n    document.getElementById('statUptime').textContent = h + 'h ' + m + 'm';\r\n  } catch (e) {\r\n    console.error(e);\r\n  }\r\n}\r\n\r\n/* ------------------------- 上游可用性 ------------------------- */\r\n\r\nconst HEALTH_LABELS = {\r\n  ok: { cls: 'badge-ok', text: '正常' },\r\n  temporarily_unavailable: { cls: 'badge-warn', text: '暂时不可用' },\r\n  longterm_unavailable: { cls: 'badge-bad', text: '长期不可用' },\r\n  stopped: { cls: 'badge-bad', text: '停止服务' }\r\n};\r\n\r\nasync function loadUpstreamHealth() {\r\n  const listEl = document.getElementById('upstreamHealthList');\r\n  const summaryEl = document.getElementById('upstreamHealthSummary');\r\n  try {\r\n    const r = await api('/admin/upstreams/health');\r\n    const items = (r.trackers || []).filter((t) => t.state !== 'ok' || !t.available || t.priority !== 50);\r\n    const by = r.byState || {};\r\n    const byBand = r.byPriorityBand || {};\r\n    summaryEl.textContent =\r\n      `共 ${r.count} 个上游 · 正常 ${by.ok || 0} · 暂时不可用 ${by.temporarily_unavailable || 0}` +\r\n      ` · 长期不可用 ${by.longterm_unavailable || 0} · 停止服务 ${by.stopped || 0}` +\r\n      ` ｜ 优先级：高 ${byBand.high || 0} · 正常 ${byBand.normal || 0} · 低 ${byBand.low || 0} · 已禁用 ${byBand.disabled || 0}`;\r\n\r\n    if (items.length === 0) {\r\n      listEl.innerHTML = '<div class=\"empty\">所有上游目前均正常（优先级均为 50）。</div>';\r\n      return;\r\n    }\r\n    items.sort((a, b) => a.priority - b.priority || (a.state === b.state ? 0 : a.state === 'ok' ? 1 : -1));\r\n    let html = '<table><thead><tr><th>URL</th><th>优先级</th><th>状态</th><th>1h 失败</th><th>7d 标记</th><th>180d 标记</th><th>恢复/删除</th><th>最近错误</th></tr></thead><tbody>';\r\n    for (const t of items) {\r\n      const meta = HEALTH_LABELS[t.state] || { cls: 'badge-warn', text: t.state };\r\n      const when = t.state === 'stopped'\r\n        ? (t.deleteAfter ? '删除于 ' + new Date(t.deleteAfter).toLocaleDateString() : '-')\r\n        : (t.unavailableUntil ? (t.available ? '可重试' : '恢复于 ' + new Date(t.unavailableUntil).toLocaleString()) : '-');\r\n      const prioCls = t.priority <= 20 ? 'badge-ok' : (t.priority >= 100 ? 'badge-bad' : 'badge-warn');\r\n      html += `<tr>\r\n        <td><span class=\"hash\" title=\"${t.url}\">${t.url.length > 60 ? t.url.slice(0, 57) + '...' : t.url}</span></td>\r\n        <td><span class=\"badge ${prioCls}\">${t.priority}</span></td>\r\n        <td><span class=\"badge ${meta.cls}\">${meta.text}</span></td>\r\n        <td class=\"muted\">${t.failureCount1h || 0}/5</td>\r\n        <td class=\"muted\">${t.tempMarks7d || 0}/3</td>\r\n        <td class=\"muted\">${t.longtermMarks180d || 0}/3</td>\r\n        <td class=\"muted\">${when}</td>\r\n        <td class=\"muted\">${t.lastError ? escapeHtml(t.lastError).slice(0, 40) : '-'}${t.lastErrorKind ? ' (' + t.lastErrorKind + ')' : ''}</td>\r\n      </tr>`;\r\n    }\r\n    html += '</tbody></table>';\r\n    listEl.innerHTML = html;\r\n  } catch (e) {\r\n    listEl.innerHTML = '<div class=\"empty status-bad\">加载失败: ' + e.message + '</div>';\r\n  }\r\n}\r\n\r\nasync function resetPriorities() {\r\n  if (!confirm('将所有 tracker 的优先级重置为 50，并重新启用被优先级规则禁用的 tracker。确定继续？')) return;\r\n  try {\r\n    const r = await api('/admin/upstreams/priorities/reset', { method: 'POST' });\r\n    toast(`已重置 ${r.count || 0} 个 tracker 的优先级`);\r\n    loadUpstreamHealth();\r\n    loadTrackers();\r\n  } catch (e) { toast('重置失败: ' + e.message, false); }\r\n}\r\n\r\n/* ------------------------- 自动更新 Tracker 列表（订阅） ------------------------- */\r\n\r\nasync function loadSyncConfig() {\r\n  const statusEl = document.getElementById('syncStatus');\r\n  try {\r\n    const r = await api('/admin/trackers/sync');\r\n    document.getElementById('syncEnabled').checked = !!r.enabled;\r\n    document.getElementById('syncUrls').value = (r.urls || []).join('\\n');\r\n    document.getElementById('syncIntervalHours').value = r.intervalHours || 24;\r\n    document.getElementById('syncMode').value = r.mode || 'merge';\r\n\r\n    const parts = [];\r\n    if (r.lastRefreshAt) parts.push('上次更新：' + new Date(r.lastRefreshAt).toLocaleString());\r\n    else parts.push('尚未更新');\r\n    if (r.enabled && r.nextRefreshAt) parts.push('下次自动更新：' + new Date(r.nextRefreshAt).toLocaleString());\r\n    if (r.managedCount) parts.push('订阅管理 ' + r.managedCount + ' 个 tracker');\r\n    if (r.lastResult && r.lastResult.ok === false) parts.push('⚠️ 上次失败：' + (r.lastResult.error || '未知错误'));\r\n    else if (r.lastResult && r.lastResult.ok) {\r\n      parts.push(`上次结果：新增 ${r.lastResult.added || 0}，更新 ${r.lastResult.updated || 0}，移除 ${r.lastResult.removed || 0}`);\r\n    }\r\n    statusEl.textContent = parts.join(' · ');\r\n  } catch (e) {\r\n    statusEl.textContent = '加载失败: ' + e.message;\r\n  }\r\n}\r\n\r\nfunction syncUrlsFromInput() {\r\n  return document.getElementById('syncUrls').value\r\n    .split(/\\r?\\n/)\r\n    .map((s) => s.trim())\r\n    .filter((s) => s && !s.startsWith('#'));\r\n}\r\n\r\nasync function saveSyncConfig() {\r\n  const urls = syncUrlsFromInput();\r\n  const enabled = document.getElementById('syncEnabled').checked;\r\n  if (enabled && urls.length === 0) { toast('启用自动更新需要至少一个 Tracker List URL', false); return; }\r\n  try {\r\n    const r = await api('/admin/trackers/sync', {\r\n      method: 'POST',\r\n      body: JSON.stringify({\r\n        enabled,\r\n        urls,\r\n        intervalHours: Number(document.getElementById('syncIntervalHours').value) || 24,\r\n        mode: document.getElementById('syncMode').value\r\n      })\r\n    });\r\n    if (!r.ok) throw new Error(r.error || '保存失败');\r\n    toast(enabled ? '已启用自动更新，将在下次请求时拉取列表' : '已保存（自动更新已关闭）');\r\n    loadSyncConfig();\r\n    loadTrackers();\r\n    loadStats();\r\n  } catch (e) { toast('保存失败: ' + e.message, false); }\r\n}\r\n\r\nasync function refreshSyncNow() {\r\n  const statusEl = document.getElementById('syncStatus');\r\n  statusEl.textContent = '正在拉取 Tracker 列表…';\r\n  try {\r\n    const r = await api('/admin/trackers/sync/refresh', { method: 'POST' });\r\n    if (!r.ok) throw new Error(r.error || '更新失败');\r\n    const res = r.result || {};\r\n    toast(`已更新：新增 ${res.added || 0}，更新 ${res.updated || 0}，移除 ${res.removed || 0}`);\r\n    loadSyncConfig();\r\n    loadTrackers();\r\n    loadStats();\r\n  } catch (e) {\r\n    statusEl.textContent = '更新失败: ' + e.message;\r\n    toast('立即更新失败: ' + e.message, false);\r\n  }\r\n}\r\n\r\nasync function loadTrackers() {\r\n  try {\r\n    const r = await api('/admin/tracker-links?enabled=all');\r\n    const el = document.getElementById('trackerList');\r\n    const trs = r.trackers || [];\r\n    if (trs.length === 0) { el.innerHTML = '<div class=\"empty\">暂无外部 tracker，添加一个以上联邦同步 peer。</div>'; return; }\r\n    const enabledCount = trs.filter(t => t.enabled).length;\r\n    const usedCount = trs.filter(t => t.enabled && t.usedToday).length;\r\n    let html = `<div class=\"tracker-summary\">今日已使用 <b class=\"status-good\">${usedCount}</b> / ${enabledCount} 个已启用的外部 tracker</div>`;\r\n    html += '<table><thead><tr><th>URL</th><th>优先级</th><th>备注</th><th>状态</th><th>今日使用</th><th>最后使用</th><th>添加时间</th><th>操作</th></tr></thead><tbody>';\r\n    for (const tr of trs) {\r\n      const enabledCls = tr.enabled ? 'badge-ok' : 'badge-bad';\r\n      const enabledTxt = tr.enabled ? '启用' : '禁用';\r\n      const priority = Number.isFinite(Number(tr.priority)) ? Number(tr.priority) : 50;\r\n      const prioCls = priority <= 20 ? 'badge-ok' : (priority >= 100 ? 'badge-bad' : 'badge-warn');\r\n      const urlDisplay = tr.url.length > 70 ? tr.url.slice(0, 67) + '...' : tr.url;\r\n      const todayBadge = !tr.enabled\r\n        ? '<span class=\"badge badge-warn\">—</span>'\r\n        : (tr.usedToday\r\n          ? '<span class=\"badge badge-ok\">✅ 已使用</span>'\r\n          : '<span class=\"badge badge-bad\">❌ 未使用</span>');\r\n      const lastUsedStr = tr.lastUsedAt ? new Date(tr.lastUsedAt).toLocaleString() : '-';\r\n      const addedStr = tr.addedAt ? new Date(tr.addedAt).toLocaleString() : '-';\r\n      html += `<tr>\r\n        <td><span class=\"hash\" title=\"${tr.url}\">${urlDisplay}</span></td>\r\n        <td><span class=\"badge ${prioCls}\">${priority}</span></td>\r\n        <td>${tr.note ? escapeHtml(tr.note) : '-'}</td>\r\n        <td><span class=\"badge ${enabledCls}\">${enabledTxt}</span></td>\r\n        <td>${todayBadge}</td>\r\n        <td class=\"muted\">${lastUsedStr}</td>\r\n        <td class=\"muted\">${addedStr}</td>\r\n        <td>\r\n          <button class=\"btn btn-sm\" onclick=\"toggleTracker('${escapeHtml(tr.url)}', ${!tr.enabled})\">${tr.enabled ? '禁用' : '启用'}</button>\r\n          <button class=\"btn btn-sm btn-danger\" onclick=\"deleteTracker('${escapeHtml(tr.url)}')\">删除</button>\r\n        </td>\r\n      </tr>`;\r\n    }\r\n    html += '</tbody></table>';\r\n    el.innerHTML = html;\r\n  } catch (e) {\r\n    document.getElementById('trackerList').innerHTML = '<div class=\"empty status-bad\">加载失败: ' + e.message + '</div>';\r\n  }\r\n}\r\n\r\n/* 今日使用列表：只显示今天成功使用过的外部 tracker，自动刷新 */\r\nasync function loadTodayTrackers() {\r\n  const el = document.getElementById('trackerTodayList');\r\n  try {\r\n    const r = await api('/admin/tracker-links');\r\n    const used = (r.trackers || []).filter(t => t.usedToday);\r\n    const updated = document.getElementById('trackerTodayUpdated');\r\n    const now = new Date();\r\n    if (updated) {\r\n      updated.textContent = (r.date || now.toLocaleDateString()) + ' · 更新于 ' + now.toLocaleTimeString();\r\n    }\r\n    if (used.length === 0) {\r\n      el.innerHTML = '<div class=\"empty\">今天还没有使用过任何外部 tracker。<br><span class=\"muted\">当客户端 announce 且成功合并上游 peer 后，这里会自动出现。</span></div>';\r\n      return;\r\n    }\r\n    used.sort((a, b) => b.lastUsedAt - a.lastUsedAt);\r\n    let html = '<table><thead><tr><th>URL</th><th>最后使用</th><th>添加时间</th></tr></thead><tbody>';\r\n    for (const tr of used) {\r\n      const urlDisplay = tr.url.length > 70 ? tr.url.slice(0, 67) + '...' : tr.url;\r\n      const lastUsedStr = tr.lastUsedAt ? new Date(tr.lastUsedAt).toLocaleString() : '-';\r\n      const addedStr = tr.addedAt ? new Date(tr.addedAt).toLocaleDateString() : '-';\r\n      html += `<tr>\r\n        <td><span class=\"hash\" title=\"${tr.url}\">${urlDisplay}</span></td>\r\n        <td>${lastUsedStr}</td>\r\n        <td class=\"muted\">${addedStr}</td>\r\n      </tr>`;\r\n    }\r\n    html += '</tbody></table>';\r\n    el.innerHTML = html;\r\n  } catch (e) {\r\n    el.innerHTML = '<div class=\"empty status-bad\">加载失败: ' + e.message + '</div>';\r\n  }\r\n}\r\n\r\nasync function addTracker() {\r\n  const url = document.getElementById('trackerUrl').value.trim();\r\n  const note = document.getElementById('trackerNote').value.trim();\r\n  if (!url) { toast('请输入 tracker URL', false); return; }\r\n  try {\r\n    await api('/admin/trackers', { method: 'POST', body: JSON.stringify({ url, enabled: true, note }) });\r\n    document.getElementById('trackerUrl').value = '';\r\n    document.getElementById('trackerNote').value = '';\r\n    loadTrackers();\r\n    loadStats();\r\n    toast('已添加外部 tracker');\r\n  } catch (e) { toast('添加失败: ' + e.message, false); }\r\n}\r\n\r\nasync function toggleTracker(url, enabled) {\r\n  try {\r\n    await api('/admin/trackers/' + encodeURIComponent(url), { method: 'PATCH', body: JSON.stringify({ enabled }) });\r\n    loadTrackers();\r\n    loadStats();\r\n  } catch (e) { toast('操作失败: ' + e.message, false); }\r\n}\r\n\r\nasync function deleteTracker(url) {\r\n  if (!confirm('确定删除该外部 tracker？')) return;\r\n  try {\r\n    await api('/admin/trackers/' + encodeURIComponent(url), { method: 'DELETE' });\r\n    loadTrackers();\r\n    loadStats();\r\n    toast('已删除');\r\n  } catch (e) { toast('删除失败: ' + e.message, false); }\r\n}\r\n\r\n/* ------------------------- 批量导入 / 获取列表 ------------------------- */\r\n\r\nfunction toggleBulkImport() {\r\n  const box = document.getElementById('bulkImportBox');\r\n  box.classList.toggle('show');\r\n  if (box.classList.contains('show')) document.getElementById('bulkImportText').focus();\r\n}\r\n\r\nfunction toggleTrackerListBox() {\r\n  document.getElementById('trackerListBox').classList.remove('show');\r\n}\r\n\r\n/* 每行一个 URL；支持 \"URL | 备注\"，# 开头为注释。 */\r\nfunction parseTrackerLines(text) {\r\n  const items = [];\r\n  for (const rawLine of String(text || '').split(/\\r?\\n/)) {\r\n    const line = rawLine.trim();\r\n    if (!line || line.startsWith('#')) continue;\r\n    const sep = line.indexOf('|');\r\n    const url = (sep >= 0 ? line.slice(0, sep) : line).trim();\r\n    const note = sep >= 0 ? line.slice(sep + 1).trim() : '';\r\n    if (!url) continue;\r\n    items.push(note ? { url, note } : { url });\r\n  }\r\n  return items;\r\n}\r\n\r\nasync function importTrackers() {\r\n  const trackers = parseTrackerLines(document.getElementById('bulkImportText').value);\r\n  if (trackers.length === 0) { toast('请先粘贴 tracker URL（每行一个）', false); return; }\r\n  try {\r\n    const r = await api('/admin/trackers/import', {\r\n      method: 'POST',\r\n      body: JSON.stringify({ trackers, merge: true })\r\n    });\r\n    let msg = `批量导入完成：新增 ${r.imported || 0}，更新 ${r.updated || 0}，跳过 ${r.skipped || 0}`;\r\n    if (r.invalid && r.invalid.length) {\r\n      msg += `，无效 ${r.invalid.length}`;\r\n      console.warn('[bulk import] invalid trackers:', r.invalid);\r\n    }\r\n    toast(msg, !(r.invalid && r.invalid.length > 0 && (r.imported || 0) + (r.updated || 0) === 0));\r\n    document.getElementById('bulkImportText').value = '';\r\n    document.getElementById('bulkImportBox').classList.remove('show');\r\n    loadTrackers();\r\n    loadStats();\r\n  } catch (e) { toast('批量导入失败: ' + e.message, false); }\r\n}\r\n\r\n/* 从远程 Tracker List（纯文本，每行一个 URL）获取并导入。 */\r\nasync function importTrackersFromUrl() {\r\n  const raw = document.getElementById('trackerListUrlInput').value.trim();\r\n  if (!raw) { toast('请输入 Tracker List URL', false); return; }\r\n  const urls = raw.split(/[\\s,]+/).filter(Boolean);\r\n  try {\r\n    const r = await api('/admin/trackers/import', {\r\n      method: 'POST',\r\n      body: JSON.stringify({ urls, merge: true })\r\n    });\r\n    const changed = (r.imported || 0) + (r.updated || 0);\r\n    let msg = `Tracker List 导入：新增 ${r.imported || 0}，更新 ${r.updated || 0}，跳过 ${r.skipped || 0}`;\r\n    if (r.fetched !== undefined) msg += `（从列表解析 ${r.fetched} 条）`;\r\n    if (r.invalid && r.invalid.length) msg += `，无效 ${r.invalid.length}`;\r\n    if (r.truncated) msg += '，已截断';\r\n    toast(msg, changed > 0 || (r.skipped || 0) > 0);\r\n    if (r.sources && r.sources.some((s) => !s.ok)) {\r\n      console.warn('[url import] failed sources:', r.sources.filter((s) => !s.ok));\r\n    }\r\n    if (r.invalid && r.invalid.length) {\r\n      console.warn('[url import] invalid trackers:', r.invalid.slice(0, 20));\r\n    }\r\n    if (changed > 0 || (r.skipped || 0) > 0) {\r\n      document.getElementById('trackerListUrlInput').value = '';\r\n      document.getElementById('bulkImportBox').classList.remove('show');\r\n      loadTrackers();\r\n      loadStats();\r\n    }\r\n  } catch (e) { toast('URL 导入失败: ' + e.message, false); }\r\n}\r\n\r\nasync function showTrackerList() {\r\n  const box = document.getElementById('trackerListBox');\r\n  box.classList.add('show');\r\n  try {\r\n    const res = await fetch('/admin/trackers/export?format=txt');\r\n    if (!res.ok) throw new Error('HTTP ' + res.status);\r\n    document.getElementById('trackerListText').value = await res.text();\r\n  } catch (e) {\r\n    document.getElementById('trackerListText').value = '加载失败: ' + e.message;\r\n  }\r\n}\r\n\r\nasync function copyTrackerList() {\r\n  const el = document.getElementById('trackerListText');\r\n  try {\r\n    await navigator.clipboard.writeText(el.value);\r\n    toast('Tracker 列表已复制');\r\n  } catch {\r\n    el.select();\r\n    try { document.execCommand('copy'); toast('Tracker 列表已复制'); } catch { toast('复制失败，请手动选择复制', false); }\r\n  }\r\n}\r\n\r\nasync function downloadTrackerList() {\r\n  try {\r\n    const res = await fetch('/admin/trackers/export');\r\n    if (!res.ok) throw new Error('HTTP ' + res.status);\r\n    const blob = await res.blob();\r\n    const a = document.createElement('a');\r\n    a.href = URL.createObjectURL(blob);\r\n    a.download = 'trackers.json';\r\n    document.body.appendChild(a);\r\n    a.click();\r\n    a.remove();\r\n    setTimeout(() => URL.revokeObjectURL(a.href), 1000);\r\n    toast('已下载 trackers.json');\r\n  } catch (e) { toast('下载失败: ' + e.message, false); }\r\n}\r\n\r\nasync function loadAlerts() {\r\n  try {\r\n    const r = await api('/admin/alerts');\r\n    const el = document.getElementById('alertList');\r\n    const alerts = r.alerts || [];\r\n    if (alerts.length === 0) { el.innerHTML = '<div class=\"empty\">暂无提醒规则，添加一个以上监控用量。</div>'; return; }\r\n    let html = '';\r\n    for (const a of alerts) {\r\n      const enabledCls = a.enabled ? 'badge-ok' : 'badge-bad';\r\n      html += `<div class=\"alert-row\">\r\n        <div style=\"flex:1;\">\r\n          <div style=\"font-weight:600;\">${escapeHtml(a.id)}</div>\r\n          <div class=\"muted\" style=\"font-size:12px;\">${a.metric} ${a.comparison} ${a.threshold} &bull; 冷却 ${Math.round(a.cooldownMs/1000/60)} 分钟 &bull; 最后触发 ${a.lastTriggered ? new Date(a.lastTriggered).toLocaleString() : '从未'}</div>\r\n        </div>\r\n        <div style=\"display:flex;gap:8px;align-items:center;\">\r\n          <label class=\"switch\" style=\"margin:0;\"><input type=\"checkbox\" ${a.enabled ? 'checked' : ''} onchange=\"toggleAlert('${escapeHtml(a.id)}', ${!a.enabled})\"><div class=\"slider\"></div></label>\r\n          <button class=\"btn btn-sm btn-danger\" onclick=\"deleteAlert('${escapeHtml(a.id)}')\">删除</button>\r\n        </div>\r\n      </div>`;\r\n    }\r\n    el.innerHTML = html;\r\n  } catch (e) {\r\n    document.getElementById('alertList').innerHTML = '<div class=\"empty status-bad\">加载失败: ' + e.message + '</div>';\r\n  }\r\n}\r\n\r\nasync function addAlert() {\r\n  const id = document.getElementById('alertId').value.trim();\r\n  const metric = document.getElementById('alertMetric').value;\r\n  const threshold = document.getElementById('alertThreshold').value.trim();\r\n  const comparison = document.getElementById('alertComparison').value;\r\n  const webhook = document.getElementById('alertWebhook').value.trim();\r\n  if (!id || !threshold) { toast('请填写 ID 和阈值', false); return; }\r\n  try {\r\n    await api('/admin/alerts', { method: 'POST', body: JSON.stringify({ id, metric, threshold, comparison, webhookUrl: webhook }) });\r\n    document.getElementById('alertId').value = '';\r\n    document.getElementById('alertThreshold').value = '';\r\n    document.getElementById('alertWebhook').value = '';\r\n    loadAlerts();\r\n    toast('已添加提醒规则');\r\n  } catch (e) { toast('添加失败: ' + e.message, false); }\r\n}\r\n\r\nasync function toggleAlert(id, enabled) {\r\n  try {\r\n    await api('/admin/alerts/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify({ enabled }) });\r\n    loadAlerts();\r\n  } catch (e) { toast('操作失败: ' + e.message, false); }\r\n}\r\n\r\nasync function deleteAlert(id) {\r\n  if (!confirm('确定删除该提醒规则？')) return;\r\n  try {\r\n    await api('/admin/alerts/' + encodeURIComponent(id), { method: 'DELETE' });\r\n    loadAlerts();\r\n    toast('已删除');\r\n  } catch (e) { toast('删除失败: ' + e.message, false); }\r\n}\r\n\r\nasync function loadTorrents() {\r\n  try {\r\n    // use export endpoint which contains all torrents\r\n    const r = await api('/admin/export');\r\n    const torrents = r.torrents || [];\r\n    const el = document.getElementById('torrentList');\r\n    if (torrents.length === 0) { el.innerHTML = '<div class=\"empty\">暂无种子记录。</div>'; return; }\r\n    let html = '<table><thead><tr><th>Info Hash</th><th>Peer 数</th><th>已完成</th><th>创建时间</th><th>更新时间</th></tr></thead><tbody>';\r\n    for (const t of torrents) {\r\n      const peers = t.peers ? Object.keys(t.peers).length : 0;\r\n      const created = t.createdAt ? new Date(t.createdAt).toLocaleString() : '-';\r\n      const updated = t.updatedAt ? new Date(t.updatedAt).toLocaleString() : '-';\r\n      html += `<tr>\r\n        <td><span class=\"hash\" title=\"${t.infoHash}\">${t.infoHash}</span></td>\r\n        <td>${peers}</td>\r\n        <td>${t.completed || 0}</td>\r\n        <td>${created}</td>\r\n        <td>${updated}</td>\r\n      </tr>`;\r\n    }\r\n    html += '</tbody></table>';\r\n    el.innerHTML = html;\r\n  } catch (e) {\r\n    document.getElementById('torrentList').innerHTML = '<div class=\"empty status-bad\">加载失败: ' + e.message + '</div>';\r\n  }\r\n}\r\n\r\nfunction escapeHtml(s) {\r\n  return String(s).replace(/[&<>\"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":\"&#39;\"}[c]));\r\n}\r\n\r\ndocument.addEventListener('DOMContentLoaded', () => {\r\n  loadStats();\r\n  loadTodayTrackers();\r\n  loadUpstreamHealth();\r\n  loadSyncConfig();\r\n  loadTrackers();\r\n  loadAlerts();\r\n  loadTorrents();\r\n  setInterval(loadStats, 15000);\r\n  setInterval(loadTodayTrackers, 30000);\r\n  setInterval(loadUpstreamHealth, 60000);\r\n  setInterval(loadSyncConfig, 60000);\r\n  setInterval(loadTrackers, 30000);\r\n  setInterval(loadAlerts, 30000);\r\n});\r\n</script>\r\n\r\n</body>\r\n</html>\r\n";
+const DASHBOARD_HTML = "<!DOCTYPE html>\r\n<html lang=\"zh-CN\">\r\n<head>\r\n<meta charset=\"UTF-8\">\r\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\r\n<title>BT Tracker 管理面板</title>\r\n<style>\r\n  * { box-sizing: border-box; margin: 0; padding: 0; }\r\n  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, 'Noto Sans SC', sans-serif; background: #f5f7fa; color: #1f2937; line-height: 1.5; }\r\n  .container { max-width: 1200px; margin: 0 auto; padding: 24px; }\r\n  header { display: flex; align-items: center; gap: 16px; margin-bottom: 24px; padding-bottom: 16px; border-bottom: 1px solid #e5e7eb; }\r\n  .logo { font-size: 20px; font-weight: 700; color: #2563eb; letter-spacing: -0.5px; }\r\n  .tagline { color: #6b7280; font-size: 14px; }\r\n  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; margin-bottom: 24px; }\r\n  .card { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 20px; box-shadow: 0 1px 3px rgba(0,0,0,0.04); }\r\n  .card h3 { font-size: 13px; text-transform: uppercase; letter-spacing: 0.05em; color: #6b7280; margin-bottom: 10px; }\r\n  .big { font-size: 34px; font-weight: 700; color: #111827; }\r\n  .muted { color: #6b7280; font-size: 14px; }\r\n  .badge { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; }\r\n  .badge-ok { background: #dcfce7; color: #166534; }\r\n  .badge-warn { background: #fef3c7; color: #92400e; }\r\n  .badge-bad { background: #fee2e2; color: #991b1b; }\r\n  .section { background: #fff; border: 1px solid #e5e7eb; border-radius: 12px; padding: 20px; margin-bottom: 24px; box-shadow: 0 1px 3px rgba(0,0,0,0.04); }\r\n  .section-title { font-size: 16px; font-weight: 700; margin-bottom: 16px; display: flex; align-items: center; gap: 8px; }\r\n  table { width: 100%; border-collapse: collapse; font-size: 14px; }\r\n  th, td { padding: 10px 8px; text-align: left; border-bottom: 1px solid #f3f4f6; }\r\n  th { font-weight: 600; color: #374151; font-size: 12px; text-transform: uppercase; letter-spacing: 0.05em; }\r\n  tr:hover { background: #f9fafb; }\r\n  .btn { display: inline-flex; align-items: center; gap: 6px; padding: 6px 14px; border: 1px solid #e5e7eb; background: #fff; color: #111827; border-radius: 8px; font-size: 13px; cursor: pointer; transition: all 0.15s; }\r\n  .btn:hover { border-color: #2563eb; color: #2563eb; background: #f0f7ff; }\r\n  .btn-primary { background: #2563eb; color: #fff; border-color: #2563eb; }\r\n  .btn-primary:hover { background: #1d4ed8; }\r\n  .btn-danger { background: #fee2e2; color: #991b1b; border-color: #fecaca; }\r\n  .btn-danger:hover { background: #fecaca; color: #991b1b; }\r\n  .btn-sm { padding: 4px 10px; font-size: 12px; }\r\n  .form-row { display: grid; grid-template-columns: 1fr 1fr auto; gap: 10px; align-items: end; margin-bottom: 12px; }\r\n  input, select { padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 8px; font-size: 13px; width: 100%; background: #fff; }\r\n  input:focus, select:focus { outline: 2px solid #2563eb; border-color: #2563eb; }\r\n  label { font-size: 12px; color: #6b7280; display: block; margin-bottom: 4px; }\r\n  .switch { position: relative; display: inline-block; width: 44px; height: 24px; }\r\n  .switch input { opacity: 0; width: 0; height: 0; position: absolute; }\r\n  .slider { position: absolute; cursor: pointer; top: 0; left: 0; right: 0; bottom: 0; background: #ccc; transition: .2s; border-radius: 24px; }\r\n  .slider:before { position: absolute; content: \"\"; height: 18px; width: 18px; left: 3px; bottom: 3px; background: #fff; transition: .2s; border-radius: 50%; }\r\n  input:checked + .slider { background: #2563eb; }\r\n  input:checked + .slider:before { transform: translateX(20px); }\r\n  .empty { color: #9ca3af; font-size: 14px; text-align: center; padding: 30px; }\r\n  .status-good { color: #166534; }\r\n  .status-bad { color: #991b1b; }\r\n  .tracker-summary { font-size: 13px; color: #6b7280; margin-bottom: 10px; }\r\n  .tracker-summary b { font-size: 14px; }\r\n  .refresh-btn { margin-left: auto; }\r\n  .hash { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: #4b5563; word-break: break-all; max-width: 160px; }\r\n  .alert-row { display: flex; align-items: center; gap: 10px; padding: 10px 0; border-bottom: 1px solid #f3f4f6; }\r\n  .alert-row:last-child { border-bottom: none; }\r\n  .toast { position: fixed; bottom: 24px; right: 24px; background: #111827; color: #fff; padding: 10px 16px; border-radius: 8px; font-size: 13px; display: none; z-index: 50; }\r\n  .toast.show { display: block; }\r\n  .modal { display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.4); z-index: 100; align-items: center; justify-content: center; }\r\n  .modal.show { display: flex; }\r\n  .modal-content { background: #fff; border-radius: 12px; padding: 24px; width: 420px; max-width: 90vw; box-shadow: 0 20px 25px -5px rgba(0,0,0,0.1); }\r\n  .modal h4 { font-size: 16px; margin-bottom: 16px; }\r\n  .modal .form-row { margin-bottom: 0; }\r\n  .kv-badge { font-family: ui-monospace, monospace; font-size: 11px; background: #f3f4f6; padding: 2px 6px; border-radius: 6px; color: #374151; }\r\n  .truncated { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\r\n  .loading { color: #6b7280; font-size: 13px; }\r\n  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }\r\n  .bulk-box { display: none; border: 1px dashed #d1d5db; border-radius: 10px; padding: 12px; margin-bottom: 14px; background: #fafafa; }\r\n  .bulk-box.show { display: block; }\r\n  .bulk-box textarea { width: 100%; min-height: 110px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 8px; margin-bottom: 8px; resize: vertical; }\r\n  .bulk-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }\r\n  .bulk-hint { font-size: 12px; color: #6b7280; margin-bottom: 8px; }\r\n  /* 表格在窄屏时可横向滚动 */\r\n  #trackerList, #trackerTodayList, #torrentList, #alertList { overflow-x: auto; -webkit-overflow-scrolling: touch; }\r\n  #trackerList table, #trackerTodayList table, #torrentList table, #alertList table { min-width: 100%; }\r\n  @media (max-width: 720px) {\r\n    .container { padding: 12px; }\r\n    header { flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }\r\n    .section, .card { padding: 14px; border-radius: 10px; }\r\n    .grid { grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }\r\n    .big { font-size: 26px; }\r\n    table { font-size: 12px; }\r\n    th, td { padding: 8px 6px; }\r\n    .form-row { grid-template-columns: 1fr; align-items: stretch; }\r\n    .hash { max-width: 120px; }\r\n    #trackerList table, #trackerTodayList table { min-width: 640px; }\r\n    #torrentList table { min-width: 560px; }\r\n  }\r\n</style>\r\n</head>\r\n<body>\r\n\r\n<div class=\"container\">\r\n  <header>\r\n    <div class=\"logo\">🌐 BT Tracker</div>\r\n    <div class=\"tagline\">BitTorrent Tracker 管理面板 &bull; 外部 Tracker 聚合 &bull; 用量提醒</div>\r\n  </header>\r\n\r\n  <!-- 统计卡片 -->\r\n  <div class=\"grid\">\r\n    <div class=\"card\">\r\n      <h3>种子总数</h3>\r\n      <div class=\"big\" id=\"statTorrents\">-</div>\r\n      <div class=\"muted\">活跃 / 归档</div>\r\n    </div>\r\n    <div class=\"card\">\r\n      <h3>Peer 总数</h3>\r\n      <div class=\"big\" id=\"statPeers\">-</div>\r\n      <div class=\"muted\">种子 + 下载者</div>\r\n    </div>\r\n    <div class=\"card\">\r\n      <h3>上报次数</h3>\r\n      <div class=\"big\" id=\"statAnnounces\">-</div>\r\n      <div class=\"muted\">累计 announce</div>\r\n    </div>\r\n    <div class=\"card\">\r\n      <h3>抓取次数</h3>\r\n      <div class=\"big\" id=\"statScrapes\">-</div>\r\n      <div class=\"muted\">累计 scrape</div>\r\n    </div>\r\n    <div class=\"card\">\r\n      <h3>外部 Tracker</h3>\r\n      <div class=\"big\" id=\"statTrackers\">-</div>\r\n      <div class=\"muted\">已启用 / 已禁用</div>\r\n    </div>\r\n    <div class=\"card\">\r\n      <h3>运行时间</h3>\r\n      <div class=\"big\" id=\"statUptime\">-</div>\r\n      <div class=\"muted\">自启动以来</div>\r\n    </div>\r\n  </div>\r\n\r\n  <!-- 今日使用的外部 Tracker（自动刷新） -->\r\n  <section class=\"section\">\r\n    <div class=\"section-title\" style=\"justify-content:space-between;\">\r\n      <span>📅 今日使用的外部 Tracker</span>\r\n      <span class=\"muted\" id=\"trackerTodayUpdated\" style=\"font-size:12px;\"></span>\r\n    </div>\r\n    <p class=\"muted\" style=\"margin-bottom:12px;\">只显示今天成功使用过的外部 tracker，列表每 30 秒自动刷新。</p>\r\n    <div id=\"trackerTodayList\" class=\"loading\">加载中...</div>\r\n  </section>\r\n\r\n  <!-- 上游可用性状态 -->\r\n  <section class=\"section\">\r\n    <div class=\"section-title\" style=\"justify-content:space-between;\">\r\n      <span>🩺 上游可用性与优先级</span>\r\n      <span style=\"display:flex; gap:8px;\">\r\n        <button class=\"btn btn-sm\" onclick=\"loadUpstreamHealth()\">刷新</button>\r\n        <button class=\"btn btn-sm\" onclick=\"resetPriorities()\">重置优先级</button>\r\n      </span>\r\n    </div>\r\n    <p class=\"muted\" style=\"margin-bottom:12px;\">\r\n      自动判定规则：1 小时内连续 5 次无合规响应 → 暂时不可用（12 小时不请求）；\r\n      7 天内 3 次暂时不可用 → 长期不可用（30 天不请求）；\r\n      180 天内 3 次长期不可用 → 停止服务（禁用，180 天后删除）。\r\n      <br>「无合规响应」包括 4xx/5xx、超时、无法解析、不可达；<b>不</b>包括「返回合法但无 peer」或「要求稍后再试」。\r\n      <br><b>优先级</b>：每个 tracker 初始 1（范围 1–100），每次客户端请求按优先级<b>从低到高</b>扇出；\r\n      返回 peer → +1，合法但无 peer → +2，无合规结果 → +5；达到 100 <b>不再直接禁用</b>。\r\n      <br><b>每日首个请求</b>：将昨日优先级最大的 <b>5%</b>（边界同值一并）标记为<b>长期不可用</b>，然后把所有 tracker 优先级重置为 1。\r\n      「除 tracker 外的所有连接优先级固定为 0」，不参与此处调度。\r\n    </p>\r\n    <div id=\"upstreamHealthSummary\" class=\"bulk-hint\"></div>\r\n    <div id=\"upstreamHealthList\" class=\"loading\">加载中...</div>\r\n  </section>\r\n\r\n  <!-- 自动更新 Tracker 列表（订阅） -->\r\n  <section class=\"section\">\r\n    <div class=\"section-title\">🔄 自动更新 Tracker 列表</div>\r\n    <p class=\"muted\" style=\"margin-bottom:12px;\">\r\n      配置纯文本 Tracker List URL（每行一个 tracker，例如\r\n      <code>https://cdn.jsdelivr.net/gh/ngosang/trackerslist@master/trackers_best.txt</code>），\r\n      系统会按周期自动拉取并更新列表，无需手动导入。\r\n    </p>\r\n\r\n    <div class=\"form-row\" style=\"grid-template-columns: 1fr auto; margin-bottom:10px;\">\r\n      <label style=\"grid-column:1 / -1; margin-bottom:0;\">\r\n        <input type=\"checkbox\" id=\"syncEnabled\" style=\"width:auto; margin-right:6px;\">\r\n        启用自动更新（每天/每 N 小时自动拉取）\r\n      </label>\r\n    </div>\r\n    <div class=\"bulk-hint\">Tracker List URL（可多行，每行一个）</div>\r\n    <textarea id=\"syncUrls\" placeholder=\"https://cdn.jsdelivr.net/gh/ngosang/trackerslist@master/trackers_best.txt\"></textarea>\r\n    <div class=\"form-row\" style=\"grid-template-columns: 160px 200px auto; margin-bottom:10px;\">\r\n      <div>\r\n        <label>更新间隔（小时）</label>\r\n        <input type=\"number\" id=\"syncIntervalHours\" min=\"1\" max=\"720\" value=\"24\">\r\n      </div>\r\n      <div>\r\n        <label>更新方式</label>\r\n        <select id=\"syncMode\">\r\n          <option value=\"merge\">合并到现有列表</option>\r\n          <option value=\"replace\">替换订阅添加的 Tracker</option>\r\n        </select>\r\n      </div>\r\n      <div style=\"display:flex; gap:8px; align-items:flex-end;\">\r\n        <button class=\"btn btn-primary btn-sm\" onclick=\"saveSyncConfig()\">保存</button>\r\n        <button class=\"btn btn-sm\" onclick=\"refreshSyncNow()\">立即更新</button>\r\n      </div>\r\n    </div>\r\n    <div id=\"syncStatus\" class=\"bulk-hint\"></div>\r\n  </section>\r\n\r\n  <!-- 外部 Tracker 管理 -->\r\n  <section class=\"section\">\r\n    <div class=\"section-title\">🔗 外部 Tracker 管理</div>\r\n\r\n    <div class=\"toolbar\">\r\n      <button class=\"btn btn-sm\" onclick=\"toggleBulkImport()\">📥 批量导入</button>\r\n      <button class=\"btn btn-sm\" onclick=\"showTrackerList()\">📋 导出 / 复制 Tracker List</button>\r\n    </div>\r\n\r\n    <div id=\"bulkImportBox\" class=\"bulk-box\">\r\n      <div class=\"bulk-hint\">方式一：从 Tracker List URL 获取纯文本列表并导入（每行一个 URL），例如\r\n        <code>https://cdn.jsdelivr.net/gh/ngosang/trackerslist@master/trackers_best.txt</code>\r\n      </div>\r\n      <div class=\"form-row\" style=\"grid-template-columns: 1fr auto; margin-bottom:14px;\">\r\n        <input type=\"text\" id=\"trackerListUrlInput\" placeholder=\"https://.../trackers_best.txt\">\r\n        <button class=\"btn btn-primary btn-sm\" onclick=\"importTrackersFromUrl()\">从 URL 导入</button>\r\n      </div>\r\n      <div class=\"bulk-hint\">方式二：手动粘贴，每行一个 tracker URL（http/https），可写 <code>URL | 备注</code>；以 # 开头的行会被忽略。</div>\r\n      <textarea id=\"bulkImportText\" placeholder=\"http://tracker1.example.com:6969/announce&#10;http://tracker2.example.com:6969/announce | 备用上游\"></textarea>\r\n      <div class=\"bulk-actions\">\r\n        <button class=\"btn btn-primary btn-sm\" onclick=\"importTrackers()\">导入粘贴内容</button>\r\n        <button class=\"btn btn-sm\" onclick=\"toggleBulkImport()\">取消</button>\r\n      </div>\r\n    </div>\r\n\r\n    <div id=\"trackerListBox\" class=\"bulk-box\">\r\n      <div class=\"bulk-hint\">当前已启用的 tracker 列表（导出/复制，不是从远程获取），每行一个 URL，可直接复制给 BitTorrent 客户端或下载 JSON。</div>\r\n      <textarea id=\"trackerListText\" readonly></textarea>\r\n      <div class=\"bulk-actions\">\r\n        <button class=\"btn btn-primary btn-sm\" onclick=\"copyTrackerList()\">复制列表</button>\r\n        <button class=\"btn btn-sm\" onclick=\"downloadTrackerList()\">下载 JSON</button>\r\n        <button class=\"btn btn-sm\" onclick=\"showTrackerList()\">刷新</button>\r\n        <button class=\"btn btn-sm\" onclick=\"toggleTrackerListBox()\">关闭</button>\r\n      </div>\r\n    </div>\r\n\r\n    <div class=\"form-row\" style=\"margin-bottom:16px;\">\r\n      <input type=\"text\" id=\"trackerUrl\" placeholder=\"http://tracker.example.com:6969/announce\">\r\n      <input type=\"text\" id=\"trackerNote\" placeholder=\"备注（可选）\">\r\n      <button class=\"btn btn-primary\" onclick=\"addTracker()\">添加</button>\r\n    </div>\r\n    <div id=\"trackerList\" class=\"loading\">加载中...</div>\r\n  </section>\r\n\r\n  <!-- 用量提醒 -->\r\n  <section class=\"section\">\r\n    <div class=\"section-title\">🔔 用量提醒 (Alerts)</div>\r\n    <p class=\"muted\" style=\"margin-bottom:12px;\">当指标超过阈值时触发通知（Webhook 或日志）。</p>\r\n    <div class=\"form-row\" style=\"margin-bottom:16px;\">\r\n      <input type=\"text\" id=\"alertId\" placeholder=\"提醒 ID（如 peers-high）\">\r\n      <select id=\"alertMetric\">\r\n        <option value=\"peers\">Peer 数量</option>\r\n        <option value=\"torrents\">种子数量</option>\r\n        <option value=\"announces\">上报次数</option>\r\n        <option value=\"scrapes\">抓取次数</option>\r\n      </select>\r\n      <input type=\"number\" id=\"alertThreshold\" placeholder=\"阈值\">\r\n      <select id=\"alertComparison\">\r\n        <option value=\"gt\">大于</option>\r\n        <option value=\"gte\">大于等于</option>\r\n        <option value=\"lt\">小于</option>\r\n        <option value=\"lte\">小于等于</option>\r\n        <option value=\"eq\">等于</option>\r\n      </select>\r\n      <input type=\"text\" id=\"alertWebhook\" placeholder=\"Webhook URL（可选）\">\r\n      <button class=\"btn btn-primary\" onclick=\"addAlert()\">添加提醒</button>\r\n    </div>\r\n    <div id=\"alertList\" class=\"loading\">加载中...</div>\r\n  </section>\r\n\r\n  <!-- 种子列表 -->\r\n  <section class=\"section\">\r\n    <div class=\"section-title\" style=\"justify-content:space-between;\">\r\n      <span>📦 种子列表</span>\r\n      <button class=\"btn btn-sm\" onclick=\"loadTorrents()\">刷新</button>\r\n    </div>\r\n    <div id=\"torrentList\" class=\"loading\">加载中...</div>\r\n  </section>\r\n\r\n  <div id=\"toast\" class=\"toast\"></div>\r\n</div>\r\n\r\n<script>\r\nconst BASE = ''; // 同域\r\n\r\nfunction toast(msg, ok = true) {\r\n  const t = document.getElementById('toast');\r\n  t.textContent = msg;\r\n  t.className = 'toast show' + (ok ? '' : ' toast-bad');\r\n  setTimeout(() => t.className = 'toast', 2500);\r\n}\r\n\r\nasync function api(path, opts = {}) {\r\n  const res = await fetch(path, {\r\n    headers: { 'Content-Type': 'application/json', ...opts.headers },\r\n    ...opts\r\n  });\r\n  const data = await res.json().catch(() => null);\r\n  if (!res.ok) throw new Error((data && data.error) || ('HTTP ' + res.status));\r\n  return data;\r\n}\r\n\r\nasync function loadStats() {\r\n  try {\r\n    const s = await api('/stats');\r\n    document.getElementById('statTorrents').textContent = s.torrents ?? 0;\r\n    document.getElementById('statPeers').textContent = s.peers ?? 0;\r\n    document.getElementById('statAnnounces').textContent = s.stats?.announces ?? 0;\r\n    document.getElementById('statScrapes').textContent = s.stats?.scrapes ?? 0;\r\n    document.getElementById('statTrackers').textContent = s.trackers ?? 0;\r\n    const ms = s.uptime ?? 0;\r\n    const h = Math.floor(ms / 3600000);\r\n    const m = Math.floor((ms % 3600000) / 60000);\r\n    document.getElementById('statUptime').textContent = h + 'h ' + m + 'm';\r\n  } catch (e) {\r\n    console.error(e);\r\n  }\r\n}\r\n\r\n/* ------------------------- 上游可用性 ------------------------- */\r\n\r\nconst HEALTH_LABELS = {\r\n  ok: { cls: 'badge-ok', text: '正常' },\r\n  temporarily_unavailable: { cls: 'badge-warn', text: '暂时不可用' },\r\n  longterm_unavailable: { cls: 'badge-bad', text: '长期不可用' },\r\n  stopped: { cls: 'badge-bad', text: '停止服务' }\r\n};\r\n\r\nasync function loadUpstreamHealth() {\r\n  const listEl = document.getElementById('upstreamHealthList');\r\n  const summaryEl = document.getElementById('upstreamHealthSummary');\r\n  try {\r\n    const r = await api('/admin/upstreams/health');\r\n    const items = (r.trackers || []).filter((t) => t.state !== 'ok' || !t.available || t.priority !== 1);\r\n    const by = r.byState || {};\r\n    const byBand = r.byPriorityBand || {};\r\n    const daily = r.dailyPrune || null;\r\n    summaryEl.textContent =\r\n      `共 ${r.count} 个上游 · 正常 ${by.ok || 0} · 暂时不可用 ${by.temporarily_unavailable || 0}` +\r\n      ` · 长期不可用 ${by.longterm_unavailable || 0} · 停止服务 ${by.stopped || 0}` +\r\n      ` ｜ 优先级：高 ${byBand.high || 0} · 正常 ${byBand.normal || 0} · 低 ${byBand.low || 0} · 顶格 ${byBand.max || 0}` +\r\n      (daily && daily.day ? ` ｜ 上次每日清理：${daily.day}，标记 ${daily.pruned || 0} 个（阈值 ${daily.threshold || '-'}）` : '');\r\n\r\n    if (items.length === 0) {\r\n      listEl.innerHTML = '<div class=\"empty\">所有上游目前均正常（优先级均为 1）。</div>';\r\n      return;\r\n    }\r\n    items.sort((a, b) => a.priority - b.priority || (a.state === b.state ? 0 : a.state === 'ok' ? 1 : -1));\r\n    let html = '<table><thead><tr><th>URL</th><th>优先级</th><th>状态</th><th>1h 失败</th><th>7d 标记</th><th>180d 标记</th><th>恢复/删除</th><th>最近错误</th></tr></thead><tbody>';\r\n    for (const t of items) {\r\n      const meta = HEALTH_LABELS[t.state] || { cls: 'badge-warn', text: t.state };\r\n      const when = t.state === 'stopped'\r\n        ? (t.deleteAfter ? '删除于 ' + new Date(t.deleteAfter).toLocaleDateString() : '-')\r\n        : (t.unavailableUntil ? (t.available ? '可重试' : '恢复于 ' + new Date(t.unavailableUntil).toLocaleString()) : '-');\r\n      const prioCls = t.priority <= 10 ? 'badge-ok' : (t.priority >= 100 ? 'badge-bad' : 'badge-warn');\r\n      html += `<tr>\r\n        <td><span class=\"hash\" title=\"${t.url}\">${t.url.length > 60 ? t.url.slice(0, 57) + '...' : t.url}</span></td>\r\n        <td><span class=\"badge ${prioCls}\">${t.priority}</span></td>\r\n        <td><span class=\"badge ${meta.cls}\">${meta.text}</span></td>\r\n        <td class=\"muted\">${t.failureCount1h || 0}/5</td>\r\n        <td class=\"muted\">${t.tempMarks7d || 0}/3</td>\r\n        <td class=\"muted\">${t.longtermMarks180d || 0}/3</td>\r\n        <td class=\"muted\">${when}</td>\r\n        <td class=\"muted\">${t.lastError ? escapeHtml(t.lastError).slice(0, 40) : '-'}${t.lastErrorKind ? ' (' + t.lastErrorKind + ')' : ''}</td>\r\n      </tr>`;\r\n    }\r\n    html += '</tbody></table>';\r\n    listEl.innerHTML = html;\r\n  } catch (e) {\r\n    listEl.innerHTML = '<div class=\"empty status-bad\">加载失败: ' + e.message + '</div>';\r\n  }\r\n}\r\n\r\nasync function resetPriorities() {\r\n  if (!confirm('将所有 tracker 的优先级重置为 1。确定继续？')) return;\r\n  try {\r\n    const r = await api('/admin/upstreams/priorities/reset', { method: 'POST' });\r\n    toast(`已重置 ${r.count || 0} 个 tracker 的优先级`);\r\n    loadUpstreamHealth();\r\n    loadTrackers();\r\n  } catch (e) { toast('重置失败: ' + e.message, false); }\r\n}\r\n\r\n/* ------------------------- 自动更新 Tracker 列表（订阅） ------------------------- */\r\n\r\nasync function loadSyncConfig() {\r\n  const statusEl = document.getElementById('syncStatus');\r\n  try {\r\n    const r = await api('/admin/trackers/sync');\r\n    document.getElementById('syncEnabled').checked = !!r.enabled;\r\n    document.getElementById('syncUrls').value = (r.urls || []).join('\\n');\r\n    document.getElementById('syncIntervalHours').value = r.intervalHours || 24;\r\n    document.getElementById('syncMode').value = r.mode || 'merge';\r\n\r\n    const parts = [];\r\n    if (r.lastRefreshAt) parts.push('上次更新：' + new Date(r.lastRefreshAt).toLocaleString());\r\n    else parts.push('尚未更新');\r\n    if (r.enabled && r.nextRefreshAt) parts.push('下次自动更新：' + new Date(r.nextRefreshAt).toLocaleString());\r\n    if (r.managedCount) parts.push('订阅管理 ' + r.managedCount + ' 个 tracker');\r\n    if (r.lastResult && r.lastResult.ok === false) parts.push('⚠️ 上次失败：' + (r.lastResult.error || '未知错误'));\r\n    else if (r.lastResult && r.lastResult.ok) {\r\n      parts.push(`上次结果：新增 ${r.lastResult.added || 0}，更新 ${r.lastResult.updated || 0}，移除 ${r.lastResult.removed || 0}`);\r\n    }\r\n    statusEl.textContent = parts.join(' · ');\r\n  } catch (e) {\r\n    statusEl.textContent = '加载失败: ' + e.message;\r\n  }\r\n}\r\n\r\nfunction syncUrlsFromInput() {\r\n  return document.getElementById('syncUrls').value\r\n    .split(/\\r?\\n/)\r\n    .map((s) => s.trim())\r\n    .filter((s) => s && !s.startsWith('#'));\r\n}\r\n\r\nasync function saveSyncConfig() {\r\n  const urls = syncUrlsFromInput();\r\n  const enabled = document.getElementById('syncEnabled').checked;\r\n  if (enabled && urls.length === 0) { toast('启用自动更新需要至少一个 Tracker List URL', false); return; }\r\n  try {\r\n    const r = await api('/admin/trackers/sync', {\r\n      method: 'POST',\r\n      body: JSON.stringify({\r\n        enabled,\r\n        urls,\r\n        intervalHours: Number(document.getElementById('syncIntervalHours').value) || 24,\r\n        mode: document.getElementById('syncMode').value\r\n      })\r\n    });\r\n    if (!r.ok) throw new Error(r.error || '保存失败');\r\n    toast(enabled ? '已启用自动更新，将在下次请求时拉取列表' : '已保存（自动更新已关闭）');\r\n    loadSyncConfig();\r\n    loadTrackers();\r\n    loadStats();\r\n  } catch (e) { toast('保存失败: ' + e.message, false); }\r\n}\r\n\r\nasync function refreshSyncNow() {\r\n  const statusEl = document.getElementById('syncStatus');\r\n  statusEl.textContent = '正在拉取 Tracker 列表…';\r\n  try {\r\n    const r = await api('/admin/trackers/sync/refresh', { method: 'POST' });\r\n    if (!r.ok) throw new Error(r.error || '更新失败');\r\n    const res = r.result || {};\r\n    toast(`已更新：新增 ${res.added || 0}，更新 ${res.updated || 0}，移除 ${res.removed || 0}`);\r\n    loadSyncConfig();\r\n    loadTrackers();\r\n    loadStats();\r\n  } catch (e) {\r\n    statusEl.textContent = '更新失败: ' + e.message;\r\n    toast('立即更新失败: ' + e.message, false);\r\n  }\r\n}\r\n\r\nasync function loadTrackers() {\r\n  try {\r\n    const r = await api('/admin/tracker-links?enabled=all');\r\n    const el = document.getElementById('trackerList');\r\n    const trs = r.trackers || [];\r\n    if (trs.length === 0) { el.innerHTML = '<div class=\"empty\">暂无外部 tracker，添加一个以上联邦同步 peer。</div>'; return; }\r\n    const enabledCount = trs.filter(t => t.enabled).length;\r\n    const usedCount = trs.filter(t => t.enabled && t.usedToday).length;\r\n    let html = `<div class=\"tracker-summary\">今日已使用 <b class=\"status-good\">${usedCount}</b> / ${enabledCount} 个已启用的外部 tracker</div>`;\r\n    html += '<table><thead><tr><th>URL</th><th>优先级</th><th>备注</th><th>状态</th><th>今日使用</th><th>最后使用</th><th>添加时间</th><th>操作</th></tr></thead><tbody>';\r\n    for (const tr of trs) {\r\n      const enabledCls = tr.enabled ? 'badge-ok' : 'badge-bad';\r\n      const enabledTxt = tr.enabled ? '启用' : '禁用';\r\n      const priority = Number.isFinite(Number(tr.priority)) ? Number(tr.priority) : 1;\r\n      const prioCls = priority <= 10 ? 'badge-ok' : (priority >= 100 ? 'badge-bad' : 'badge-warn');\r\n      const urlDisplay = tr.url.length > 70 ? tr.url.slice(0, 67) + '...' : tr.url;\r\n      const todayBadge = !tr.enabled\r\n        ? '<span class=\"badge badge-warn\">—</span>'\r\n        : (tr.usedToday\r\n          ? '<span class=\"badge badge-ok\">✅ 已使用</span>'\r\n          : '<span class=\"badge badge-bad\">❌ 未使用</span>');\r\n      const lastUsedStr = tr.lastUsedAt ? new Date(tr.lastUsedAt).toLocaleString() : '-';\r\n      const addedStr = tr.addedAt ? new Date(tr.addedAt).toLocaleString() : '-';\r\n      html += `<tr>\r\n        <td><span class=\"hash\" title=\"${tr.url}\">${urlDisplay}</span></td>\r\n        <td><span class=\"badge ${prioCls}\">${priority}</span></td>\r\n        <td>${tr.note ? escapeHtml(tr.note) : '-'}</td>\r\n        <td><span class=\"badge ${enabledCls}\">${enabledTxt}</span></td>\r\n        <td>${todayBadge}</td>\r\n        <td class=\"muted\">${lastUsedStr}</td>\r\n        <td class=\"muted\">${addedStr}</td>\r\n        <td>\r\n          <button class=\"btn btn-sm\" onclick=\"toggleTracker('${escapeHtml(tr.url)}', ${!tr.enabled})\">${tr.enabled ? '禁用' : '启用'}</button>\r\n          <button class=\"btn btn-sm btn-danger\" onclick=\"deleteTracker('${escapeHtml(tr.url)}')\">删除</button>\r\n        </td>\r\n      </tr>`;\r\n    }\r\n    html += '</tbody></table>';\r\n    el.innerHTML = html;\r\n  } catch (e) {\r\n    document.getElementById('trackerList').innerHTML = '<div class=\"empty status-bad\">加载失败: ' + e.message + '</div>';\r\n  }\r\n}\r\n\r\n/* 今日使用列表：只显示今天成功使用过的外部 tracker，自动刷新 */\r\nasync function loadTodayTrackers() {\r\n  const el = document.getElementById('trackerTodayList');\r\n  try {\r\n    const r = await api('/admin/tracker-links');\r\n    const used = (r.trackers || []).filter(t => t.usedToday);\r\n    const updated = document.getElementById('trackerTodayUpdated');\r\n    const now = new Date();\r\n    if (updated) {\r\n      updated.textContent = (r.date || now.toLocaleDateString()) + ' · 更新于 ' + now.toLocaleTimeString();\r\n    }\r\n    if (used.length === 0) {\r\n      el.innerHTML = '<div class=\"empty\">今天还没有使用过任何外部 tracker。<br><span class=\"muted\">当客户端 announce 且成功合并上游 peer 后，这里会自动出现。</span></div>';\r\n      return;\r\n    }\r\n    used.sort((a, b) => b.lastUsedAt - a.lastUsedAt);\r\n    let html = '<table><thead><tr><th>URL</th><th>最后使用</th><th>添加时间</th></tr></thead><tbody>';\r\n    for (const tr of used) {\r\n      const urlDisplay = tr.url.length > 70 ? tr.url.slice(0, 67) + '...' : tr.url;\r\n      const lastUsedStr = tr.lastUsedAt ? new Date(tr.lastUsedAt).toLocaleString() : '-';\r\n      const addedStr = tr.addedAt ? new Date(tr.addedAt).toLocaleDateString() : '-';\r\n      html += `<tr>\r\n        <td><span class=\"hash\" title=\"${tr.url}\">${urlDisplay}</span></td>\r\n        <td>${lastUsedStr}</td>\r\n        <td class=\"muted\">${addedStr}</td>\r\n      </tr>`;\r\n    }\r\n    html += '</tbody></table>';\r\n    el.innerHTML = html;\r\n  } catch (e) {\r\n    el.innerHTML = '<div class=\"empty status-bad\">加载失败: ' + e.message + '</div>';\r\n  }\r\n}\r\n\r\nasync function addTracker() {\r\n  const url = document.getElementById('trackerUrl').value.trim();\r\n  const note = document.getElementById('trackerNote').value.trim();\r\n  if (!url) { toast('请输入 tracker URL', false); return; }\r\n  try {\r\n    await api('/admin/trackers', { method: 'POST', body: JSON.stringify({ url, enabled: true, note }) });\r\n    document.getElementById('trackerUrl').value = '';\r\n    document.getElementById('trackerNote').value = '';\r\n    loadTrackers();\r\n    loadStats();\r\n    toast('已添加外部 tracker');\r\n  } catch (e) { toast('添加失败: ' + e.message, false); }\r\n}\r\n\r\nasync function toggleTracker(url, enabled) {\r\n  try {\r\n    await api('/admin/trackers/' + encodeURIComponent(url), { method: 'PATCH', body: JSON.stringify({ enabled }) });\r\n    loadTrackers();\r\n    loadStats();\r\n  } catch (e) { toast('操作失败: ' + e.message, false); }\r\n}\r\n\r\nasync function deleteTracker(url) {\r\n  if (!confirm('确定删除该外部 tracker？')) return;\r\n  try {\r\n    await api('/admin/trackers/' + encodeURIComponent(url), { method: 'DELETE' });\r\n    loadTrackers();\r\n    loadStats();\r\n    toast('已删除');\r\n  } catch (e) { toast('删除失败: ' + e.message, false); }\r\n}\r\n\r\n/* ------------------------- 批量导入 / 获取列表 ------------------------- */\r\n\r\nfunction toggleBulkImport() {\r\n  const box = document.getElementById('bulkImportBox');\r\n  box.classList.toggle('show');\r\n  if (box.classList.contains('show')) document.getElementById('bulkImportText').focus();\r\n}\r\n\r\nfunction toggleTrackerListBox() {\r\n  document.getElementById('trackerListBox').classList.remove('show');\r\n}\r\n\r\n/* 每行一个 URL；支持 \"URL | 备注\"，# 开头为注释。 */\r\nfunction parseTrackerLines(text) {\r\n  const items = [];\r\n  for (const rawLine of String(text || '').split(/\\r?\\n/)) {\r\n    const line = rawLine.trim();\r\n    if (!line || line.startsWith('#')) continue;\r\n    const sep = line.indexOf('|');\r\n    const url = (sep >= 0 ? line.slice(0, sep) : line).trim();\r\n    const note = sep >= 0 ? line.slice(sep + 1).trim() : '';\r\n    if (!url) continue;\r\n    items.push(note ? { url, note } : { url });\r\n  }\r\n  return items;\r\n}\r\n\r\nasync function importTrackers() {\r\n  const trackers = parseTrackerLines(document.getElementById('bulkImportText').value);\r\n  if (trackers.length === 0) { toast('请先粘贴 tracker URL（每行一个）', false); return; }\r\n  try {\r\n    const r = await api('/admin/trackers/import', {\r\n      method: 'POST',\r\n      body: JSON.stringify({ trackers, merge: true })\r\n    });\r\n    let msg = `批量导入完成：新增 ${r.imported || 0}，更新 ${r.updated || 0}，跳过 ${r.skipped || 0}`;\r\n    if (r.invalid && r.invalid.length) {\r\n      msg += `，无效 ${r.invalid.length}`;\r\n      console.warn('[bulk import] invalid trackers:', r.invalid);\r\n    }\r\n    toast(msg, !(r.invalid && r.invalid.length > 0 && (r.imported || 0) + (r.updated || 0) === 0));\r\n    document.getElementById('bulkImportText').value = '';\r\n    document.getElementById('bulkImportBox').classList.remove('show');\r\n    loadTrackers();\r\n    loadStats();\r\n  } catch (e) { toast('批量导入失败: ' + e.message, false); }\r\n}\r\n\r\n/* 从远程 Tracker List（纯文本，每行一个 URL）获取并导入。 */\r\nasync function importTrackersFromUrl() {\r\n  const raw = document.getElementById('trackerListUrlInput').value.trim();\r\n  if (!raw) { toast('请输入 Tracker List URL', false); return; }\r\n  const urls = raw.split(/[\\s,]+/).filter(Boolean);\r\n  try {\r\n    const r = await api('/admin/trackers/import', {\r\n      method: 'POST',\r\n      body: JSON.stringify({ urls, merge: true })\r\n    });\r\n    const changed = (r.imported || 0) + (r.updated || 0);\r\n    let msg = `Tracker List 导入：新增 ${r.imported || 0}，更新 ${r.updated || 0}，跳过 ${r.skipped || 0}`;\r\n    if (r.fetched !== undefined) msg += `（从列表解析 ${r.fetched} 条）`;\r\n    if (r.invalid && r.invalid.length) msg += `，无效 ${r.invalid.length}`;\r\n    if (r.truncated) msg += '，已截断';\r\n    toast(msg, changed > 0 || (r.skipped || 0) > 0);\r\n    if (r.sources && r.sources.some((s) => !s.ok)) {\r\n      console.warn('[url import] failed sources:', r.sources.filter((s) => !s.ok));\r\n    }\r\n    if (r.invalid && r.invalid.length) {\r\n      console.warn('[url import] invalid trackers:', r.invalid.slice(0, 20));\r\n    }\r\n    if (changed > 0 || (r.skipped || 0) > 0) {\r\n      document.getElementById('trackerListUrlInput').value = '';\r\n      document.getElementById('bulkImportBox').classList.remove('show');\r\n      loadTrackers();\r\n      loadStats();\r\n    }\r\n  } catch (e) { toast('URL 导入失败: ' + e.message, false); }\r\n}\r\n\r\nasync function showTrackerList() {\r\n  const box = document.getElementById('trackerListBox');\r\n  box.classList.add('show');\r\n  try {\r\n    const res = await fetch('/admin/trackers/export?format=txt');\r\n    if (!res.ok) throw new Error('HTTP ' + res.status);\r\n    document.getElementById('trackerListText').value = await res.text();\r\n  } catch (e) {\r\n    document.getElementById('trackerListText').value = '加载失败: ' + e.message;\r\n  }\r\n}\r\n\r\nasync function copyTrackerList() {\r\n  const el = document.getElementById('trackerListText');\r\n  try {\r\n    await navigator.clipboard.writeText(el.value);\r\n    toast('Tracker 列表已复制');\r\n  } catch {\r\n    el.select();\r\n    try { document.execCommand('copy'); toast('Tracker 列表已复制'); } catch { toast('复制失败，请手动选择复制', false); }\r\n  }\r\n}\r\n\r\nasync function downloadTrackerList() {\r\n  try {\r\n    const res = await fetch('/admin/trackers/export');\r\n    if (!res.ok) throw new Error('HTTP ' + res.status);\r\n    const blob = await res.blob();\r\n    const a = document.createElement('a');\r\n    a.href = URL.createObjectURL(blob);\r\n    a.download = 'trackers.json';\r\n    document.body.appendChild(a);\r\n    a.click();\r\n    a.remove();\r\n    setTimeout(() => URL.revokeObjectURL(a.href), 1000);\r\n    toast('已下载 trackers.json');\r\n  } catch (e) { toast('下载失败: ' + e.message, false); }\r\n}\r\n\r\nasync function loadAlerts() {\r\n  try {\r\n    const r = await api('/admin/alerts');\r\n    const el = document.getElementById('alertList');\r\n    const alerts = r.alerts || [];\r\n    if (alerts.length === 0) { el.innerHTML = '<div class=\"empty\">暂无提醒规则，添加一个以上监控用量。</div>'; return; }\r\n    let html = '';\r\n    for (const a of alerts) {\r\n      const enabledCls = a.enabled ? 'badge-ok' : 'badge-bad';\r\n      html += `<div class=\"alert-row\">\r\n        <div style=\"flex:1;\">\r\n          <div style=\"font-weight:600;\">${escapeHtml(a.id)}</div>\r\n          <div class=\"muted\" style=\"font-size:12px;\">${a.metric} ${a.comparison} ${a.threshold} &bull; 冷却 ${Math.round(a.cooldownMs/1000/60)} 分钟 &bull; 最后触发 ${a.lastTriggered ? new Date(a.lastTriggered).toLocaleString() : '从未'}</div>\r\n        </div>\r\n        <div style=\"display:flex;gap:8px;align-items:center;\">\r\n          <label class=\"switch\" style=\"margin:0;\"><input type=\"checkbox\" ${a.enabled ? 'checked' : ''} onchange=\"toggleAlert('${escapeHtml(a.id)}', ${!a.enabled})\"><div class=\"slider\"></div></label>\r\n          <button class=\"btn btn-sm btn-danger\" onclick=\"deleteAlert('${escapeHtml(a.id)}')\">删除</button>\r\n        </div>\r\n      </div>`;\r\n    }\r\n    el.innerHTML = html;\r\n  } catch (e) {\r\n    document.getElementById('alertList').innerHTML = '<div class=\"empty status-bad\">加载失败: ' + e.message + '</div>';\r\n  }\r\n}\r\n\r\nasync function addAlert() {\r\n  const id = document.getElementById('alertId').value.trim();\r\n  const metric = document.getElementById('alertMetric').value;\r\n  const threshold = document.getElementById('alertThreshold').value.trim();\r\n  const comparison = document.getElementById('alertComparison').value;\r\n  const webhook = document.getElementById('alertWebhook').value.trim();\r\n  if (!id || !threshold) { toast('请填写 ID 和阈值', false); return; }\r\n  try {\r\n    await api('/admin/alerts', { method: 'POST', body: JSON.stringify({ id, metric, threshold, comparison, webhookUrl: webhook }) });\r\n    document.getElementById('alertId').value = '';\r\n    document.getElementById('alertThreshold').value = '';\r\n    document.getElementById('alertWebhook').value = '';\r\n    loadAlerts();\r\n    toast('已添加提醒规则');\r\n  } catch (e) { toast('添加失败: ' + e.message, false); }\r\n}\r\n\r\nasync function toggleAlert(id, enabled) {\r\n  try {\r\n    await api('/admin/alerts/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify({ enabled }) });\r\n    loadAlerts();\r\n  } catch (e) { toast('操作失败: ' + e.message, false); }\r\n}\r\n\r\nasync function deleteAlert(id) {\r\n  if (!confirm('确定删除该提醒规则？')) return;\r\n  try {\r\n    await api('/admin/alerts/' + encodeURIComponent(id), { method: 'DELETE' });\r\n    loadAlerts();\r\n    toast('已删除');\r\n  } catch (e) { toast('删除失败: ' + e.message, false); }\r\n}\r\n\r\nasync function loadTorrents() {\r\n  try {\r\n    // use export endpoint which contains all torrents\r\n    const r = await api('/admin/export');\r\n    const torrents = r.torrents || [];\r\n    const el = document.getElementById('torrentList');\r\n    if (torrents.length === 0) { el.innerHTML = '<div class=\"empty\">暂无种子记录。</div>'; return; }\r\n    let html = '<table><thead><tr><th>Info Hash</th><th>Peer 数</th><th>已完成</th><th>创建时间</th><th>更新时间</th></tr></thead><tbody>';\r\n    for (const t of torrents) {\r\n      const peers = t.peers ? Object.keys(t.peers).length : 0;\r\n      const created = t.createdAt ? new Date(t.createdAt).toLocaleString() : '-';\r\n      const updated = t.updatedAt ? new Date(t.updatedAt).toLocaleString() : '-';\r\n      html += `<tr>\r\n        <td><span class=\"hash\" title=\"${t.infoHash}\">${t.infoHash}</span></td>\r\n        <td>${peers}</td>\r\n        <td>${t.completed || 0}</td>\r\n        <td>${created}</td>\r\n        <td>${updated}</td>\r\n      </tr>`;\r\n    }\r\n    html += '</tbody></table>';\r\n    el.innerHTML = html;\r\n  } catch (e) {\r\n    document.getElementById('torrentList').innerHTML = '<div class=\"empty status-bad\">加载失败: ' + e.message + '</div>';\r\n  }\r\n}\r\n\r\nfunction escapeHtml(s) {\r\n  return String(s).replace(/[&<>\"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":\"&#39;\"}[c]));\r\n}\r\n\r\ndocument.addEventListener('DOMContentLoaded', () => {\r\n  loadStats();\r\n  loadTodayTrackers();\r\n  loadUpstreamHealth();\r\n  loadSyncConfig();\r\n  loadTrackers();\r\n  loadAlerts();\r\n  loadTorrents();\r\n  setInterval(loadStats, 15000);\r\n  setInterval(loadTodayTrackers, 30000);\r\n  setInterval(loadUpstreamHealth, 60000);\r\n  setInterval(loadSyncConfig, 60000);\r\n  setInterval(loadTrackers, 30000);\r\n  setInterval(loadAlerts, 30000);\r\n});\r\n</script>\r\n\r\n</body>\r\n</html>\r\n";

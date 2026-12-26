@@ -14,7 +14,7 @@
 | 📥 **Tracker List URL 批量导入** | 支持从纯文本 Tracker List URL（每行一个 tracker，如 ngosang/trackerslist 的 `trackers_best.txt`）一次性获取并导入；也可手动粘贴多行 URL |
 | 🔄 **Tracker List 自动更新（订阅）** | 配置 Tracker List URL 与更新间隔（默认 24 小时），系统到期自动拉取并合并/替换列表，无需手动导入；面板提供「立即更新」 |
 | 🩺 **上游可用性自动判定** | 按失败次数自动降级/禁用失效上游：1 小时内 5 次无合规响应 → 12 小时不请求；7 天内 3 次 → 30 天不请求；180 天内 3 次 → 停止服务并禁用，180 天后删除 |
-| 🎚️ **上游优先级调度** | 每个 tracker 初始优先级 50（1–100），按优先级从低到高扇出；返回 peer → −3，合法但无 peer → −1，无合规结果 → +2；达到 100 自动禁用 |
+| 🎚️ **上游优先级调度** | 每个 tracker 初始优先级 1（1–100），按优先级从低到高扇出；返回 peer → +1，合法但无 peer → +2，无合规结果 → +5；每日首个请求把昨日优先级最大的 5%（含边界同值）标记为长期不可用并重置全部优先级为 1 |
 | 🗄️ **Cloudflare D1 存储** | 绑定 `BT_DB` 后，高频数据（torrents/peers、tracker 优先级/健康/使用记录、告警、订阅）全部走 D1，不再受 KV 免费版写入限额约束 |
 | 📋 **Tracker List 导出** | 一键复制已启用 tracker 列表，或导出 `trackers.json` / `trackers.txt` |
 | 🔐 **Dashboard 密码鉴权** | 配置密码后，`/dashboard` 与全部 `/admin/*` 接口使用 HTTP Basic Auth 保护；`/announce`、`/scrape`、`/stats` 保持公开 |
@@ -44,7 +44,7 @@ bt-tracker/
 │   ├── tracker-list.js     # 纯文本 Tracker List URL 抓取与解析（批量导入用）
 │   ├── tracker-list-sync.js # Tracker List 订阅：到期判断、自动合并/替换、请求驱动刷新
 │   ├── tracker-health.js    # 上游可用性状态机（暂时/长期不可用、停止服务、删除）
-│   ├── tracker-priority.js  # 上游优先级调度（初始 50，范围 1–100，扇出排序与增减规则）
+│   ├── tracker-priority.js  # 上游优先级调度（初始 1，范围 1–100，扇出排序、+1/+2/+5 与每日 5% 清理）
 │   ├── d1-store.js          # Cloudflare D1 存储后端（高频数据，替代 KV）
 │   ├── server.js           # Node.js HTTP 服务器入口（Replit）
 │   ├── worker.js           # Cloudflare Workers 入口（CLI / Git 部署）
@@ -591,18 +591,30 @@ Node/Replit 部署同样按需触发，行为一致；也可用 `POST /admin/tra
 
 | 规则 | 值 |
 |------|-----|
-| 初始优先级 | `50`（范围 `1`–`100`） |
+| 初始优先级 | `1`（范围 `1`–`100`；数字越小越优先，数值越大越差） |
 | 非 tracker 连接 | 固定 `0`，不参与本调度（本项目只调度 tracker） |
-| 扇出顺序 | 优先级**从低到高**（数字越小越先查）；预算不足时高优先级先占用 |
-| 上次返回 peer | `−3` |
-| 合法返回但无 peer（含「稍后再试」的 `failure reason`） | `−1` |
-| 无合规结果（4xx/5xx、超时、不可达、非法响应） | `+2`；**达到 100 时 `enabled=false`** |
+| 扇出顺序 | 优先级**从低到高**（数字越小越先查）；预算不足时优先级高的先占用 |
+| 上次返回 peer | `+1` |
+| 合法返回但无 peer（含「稍后再试」的 `failure reason`） | `+2` |
+| 无合规结果（4xx/5xx、超时、不可达、非法响应） | `+5`；**不再在 100 时禁用**（到 100 只是上限钳制） |
 
-- 优先级随 tracker 记录持久化，单次 announce 一次读 + 一次批写（D1/KV 都只写一次）。
-- 旧数据没有 `priority` 字段时按 50 处理，首次评估后落盘。
-- 面板「🩺 上游可用性与优先级」显示每个 tracker 的优先级与档位（高 ≤20 / 正常 21–60 / 低 61–99 / 已禁用 100），并提供「重置优先级」（全部回到 50，并重新启用被优先级规则禁用的 tracker；手动禁用与健康停止的不动）。
-- API：`GET /admin/upstreams/health` 返回 `priority`、`priorityBand`、`byPriorityBand` 以及 `fanOutOrder`（当前可用的扇出顺序预览）；`POST /admin/upstreams/priorities/reset` 重置。
-- 单个 tracker 可用 `PATCH /admin/trackers/<url>` 传 `{ "priority": 30 }` 手动调优（自动钳制到 1–100）。
+**每日 5% 清理（替代原来的 100 禁用）**：每天**第一个请求**到来时（`handleRequest` 在 announce 前调用 `runDailyPriorityPrune`）：
+
+1. 取昨日参与过评估（`priority > 1`）的 tracker，按优先级从大到小排序；
+2. `k = ceil(参与数 × 5%)`，取第 `k` 大的优先级作为阈值；
+3. **所有优先级 ≥ 阈值的 tracker** 一并标记为「长期不可用」（即边界处与第 5% 同值的也全部纳入），持续 30 天不请求；
+4. 然后**所有** tracker 的优先级重置为 `1`（含从未参与评估的）；
+5. 写入 `priority-daily` 标记（按本地日历日），当天后续请求不再重复执行。
+
+注意：
+- 从未被请求过的 tracker 优先级保持 1，不参与排名，因此**不会**因为「没人用」而被当成最差清掉。
+- 每日清理产生的「长期不可用」是一次正式的 long-term mark，参与健康规则「180 天内 3 次长期不可用 → 停止服务」的累计；同一自然日内的重复标记会去重，不会重复计数。
+- **并列保护**：优先级是整数，大列表中很容易出现大量同分（例如 1242 个 tracker 今天都只被请求 1 次，全是 2 分）。若边界同值组超过 `k × 2`，则回退为只取前 `k` 个（确定性排序），避免一天把大量健康 tracker 全部标为长期不可用。该保护由 `DAILY_PRUNE_TIE_MAX_FACTOR` 控制，设为 `0` 可关闭、恢复严格的「同值全部标记」。
+- 首次部署（还没有 `priority-daily` 记录）的第一个请求只把旧版本遗留的优先级统一重置为 1（升级迁移），不做清理。
+- 优先级随 tracker 记录持久化（单次 announce 一次读 + 一次批写）；旧数据缺 `priority` 字段按 1 处理。
+- 面板「🩺 上游可用性与优先级」显示每个 tracker 的优先级与档位（高 ≤10 / 正常 11–40 / 低 41–99 / 顶格 100）、上次每日清理摘要，并提供「重置优先级」（全部回到 1）。
+- API：`GET /admin/upstreams/health` 额外返回 `dailyPrune`（上次清理摘要）与 `fanOutOrder`；`POST /admin/upstreams/priorities/reset` 手动重置。
+- 单个 tracker 可用 `PATCH /admin/trackers/<url>` 传 `{ "priority": 30 }` 手动调优（钳制到 1–100）。
 
 #### Cloudflare D1 存储（高频数据）
 

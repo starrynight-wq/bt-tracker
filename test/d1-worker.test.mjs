@@ -78,8 +78,8 @@ test('worker uses D1 when BT_DB is bound and migrates KV trackers once', async (
 
   /* seed legacy KV state: trackers doc + sync doc */
   await kv.put('bt:__trackers__', JSON.stringify({
-    'http://legacy1.example/announce': { url: 'http://legacy1.example/announce', enabled: true, priority: 50 },
-    'http://legacy2.example/announce': { url: 'http://legacy2.example/announce', enabled: true, priority: 50 }
+    'http://legacy1.example/announce': { url: 'http://legacy1.example/announce', enabled: true, priority: 1 },
+    'http://legacy2.example/announce': { url: 'http://legacy2.example/announce', enabled: true, priority: 1 }
   }));
   await kv.put('bt:__sync__', JSON.stringify({ config: { enabled: true, urls: ['https://list'], intervalHours: 24, mode: 'merge' } }));
 
@@ -103,9 +103,24 @@ test('announce on D1 stores peers and updates priority; health API exposes order
   const env = makeEnv();
   const kv = env.BT_TRACKERS;
   await kv.put('bt:__trackers__', JSON.stringify({
-    'http://good.example/announce': { url: 'http://good.example/announce', enabled: true, priority: 60 },
-    'http://bad.example/announce': { url: 'http://bad.example/announce', enabled: true, priority: 40 }
+    'http://good.example/announce': { url: 'http://good.example/announce', enabled: true, priority: 1 },
+    'http://bad.example/announce': { url: 'http://bad.example/announce', enabled: true, priority: 1 }
   }));
+
+  /* First request records the daily checkpoint and normalises legacy values. */
+  await worker.fetch(new Request('https://t.test/stats'), env);
+
+  /* Give the two trackers distinct "yesterday" scores through the admin API. */
+  const patch = async (url, priority) => {
+    const r = await worker.fetch(new Request(`https://t.test/admin/trackers/${encodeURIComponent(url)}`, {
+      method: 'PATCH',
+      headers: { ...ADMIN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ priority })
+    }), env);
+    assert.equal(r.status, 200);
+  };
+  await patch('http://good.example/announce', 60);
+  await patch('http://bad.example/announce', 40);
 
   const ih = '0123456789abcdef0123456789abcdef01234567';
   const res = await worker.fetch(new Request(
@@ -126,15 +141,14 @@ test('announce on D1 stores peers and updates priority; health API exposes order
   const bad = health.trackers.find((t) => t.url === 'http://bad.example/announce');
   /*
    * The worker builds its own Cloudflare adapter, so example.com upstreams are
-   * really attempted and fail here. No conforming result -> +2 each:
-   *   60 -> 62 and 40 -> 42. The relative order is unchanged.
+   * really attempted and fail here. No conforming result -> +5 each:
+   *   60 -> 65 and 40 -> 45. The relative order is unchanged.
    */
-  assert.equal(good.priority, 62, 'initial 60 + 2 for an unreachable upstream');
-  assert.equal(bad.priority, 42, 'initial 40 + 2 for an unreachable upstream');
+  assert.equal(good.priority, 65, 'initial 60 + 5 for an unreachable upstream');
+  assert.equal(bad.priority, 45, 'initial 40 + 5 for an unreachable upstream');
   assert.deepEqual(health.fanOutOrder.map((x) => x.url), ['http://bad.example/announce', 'http://good.example/announce'],
     'fan-out order is priority ascending (low number first)');
-  assert.equal(health.byPriorityBand.normal, 1, '42 is in the normal band (21-60)');
-  assert.equal(health.byPriorityBand.low, 1, '62 is in the low band (61-99)');
+  assert.equal(health.byPriorityBand.low, 2, '45 and 65 are both in the low band (41-99)');
 });
 
 test('reset priorities re-enables priority-disabled trackers', async () => {
@@ -149,6 +163,9 @@ test('reset priorities re-enables priority-disabled trackers', async () => {
   await store.putTracker('http://manual.example/announce', {
     url: 'http://manual.example/announce', enabled: false, priority: 50
   });
+  await store.putTracker('http://pruned.example/announce', {
+    url: 'http://pruned.example/announce', enabled: true, priority: 80, disabledBy: 'daily_prune'
+  });
 
   const res = await worker.fetch(new Request('https://t.test/admin/upstreams/priorities/reset', { method: 'POST', headers: ADMIN }), env);
   assert.equal(res.status, 200);
@@ -158,9 +175,13 @@ test('reset priorities re-enables priority-disabled trackers', async () => {
 
   const trackers = await store.getTrackers();
   const dead = trackers.get('http://dead.example/announce');
-  assert.equal(dead.priority, 50);
-  assert.equal(dead.enabled, true, 'priority kill switch is cleared');
+  assert.equal(dead.priority, 1, 'reset back to INITIAL_PRIORITY');
+  assert.equal(dead.enabled, true, 'legacy priority kill switch is cleared on reset');
   assert.equal(dead.disabledBy, undefined);
   const manual = trackers.get('http://manual.example/announce');
+  assert.equal(manual.priority, 1);
   assert.equal(manual.enabled, false, 'manually disabled trackers stay disabled');
+  const pruned = trackers.get('http://pruned.example/announce');
+  assert.equal(pruned.priority, 1);
+  assert.equal(pruned.enabled, true, 'daily-pruned trackers keep their health state, reset does not disable/enable them');
 });

@@ -59,7 +59,7 @@ export class D1Store extends Store {
 
   _key(name) { return this._prefix + name; }
 
-  /* Small metadata slots (used for the one-time KV -> D1 migration marker). */
+  /* Small metadata slots (daily priority prune marker, KV migration marker). */
   async getMeta(name) {
     const raw = await this._get('meta:' + name);
     if (!raw) return null;
@@ -67,6 +67,7 @@ export class D1Store extends Store {
   }
   async setMeta(name, value) {
     await this._put('meta:' + name, JSON.stringify(value));
+    return value;
   }
 
   /** Create the table on first use (cached per isolate). */

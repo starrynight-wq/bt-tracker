@@ -1,4 +1,4 @@
-﻿/*
+/*
  * End-to-end verification of the priority scheduler on the Node server:
  *
  *   - upstreams start at priority 50
@@ -97,7 +97,7 @@ try {
 
   let health = await (await fetch(`${BASE}/admin/upstreams/health`)).json();
   console.log('[1] initial priorities:', JSON.stringify(health.trackers.map((t) => [t.url.match(/:(\d+)\//)[1], t.priority])));
-  assert.deepEqual(health.trackers.map((t) => t.priority), [50, 50, 50], 'all start at 50');
+  assert.deepEqual(health.trackers.map((t) => t.priority), [1, 1, 1], 'all start at 1');
   console.log('[2] initial fan-out order:', JSON.stringify(health.fanOutOrder.map((x) => x.url.match(/:(\d+)\//)[1])));
 
   /* announce twice so the deltas are unambiguous (two attempts per upstream) */
@@ -116,32 +116,29 @@ try {
   console.log('[3] priorities after announces:', JSON.stringify(Object.fromEntries(Object.entries(byPort).map(([k, v]) => [k, v.priority]))));
 
   /*
-   * Counts may vary with how many announces ran above; assert the RULES instead
-   * of exact totals:
-   *   good (peers returned)  -> strictly less than 50 (-3 per attempt)
-   *   empty (valid, no peer) -> strictly less than 50 (-1 per attempt), still enabled
-   *   bad (HTTP 500)         -> strictly greater than 50 (+2 per attempt)
+   * Two attempts per upstream starting from priority 1:
+   *   good  (peers returned)  -> 1 + 1 + 1 = 3
+   *   empty (valid, no peer)  -> 1 + 2 + 2 = 5
+   *   bad   (HTTP 500)        -> 1 + 5 + 5 = 11
+   * Higher = worse; nobody is disabled.
    */
-  const goodP = byPort[String(UP_GOOD)].priority;
-  const emptyP = byPort[String(UP_EMPTY)].priority;
-  const badP = byPort[String(UP_BAD)].priority;
-  assert.ok(goodP < 50, `good should improve, got ${goodP}`);
-  assert.ok(emptyP < 50, `empty-valid should improve, got ${emptyP}`);
-  assert.ok(badP > 50, `bad should worsen, got ${badP}`);
-  assert.ok(goodP <= emptyP, `peer-returning tracker should be <= valid-empty (${goodP} vs ${emptyP})`);
+  assert.equal(byPort[String(UP_GOOD)].priority, 3, 'peers -> +1 per attempt');
+  assert.equal(byPort[String(UP_EMPTY)].priority, 5, 'valid without peers -> +2 per attempt');
+  assert.equal(byPort[String(UP_BAD)].priority, 11, 'no conforming result -> +5 per attempt');
   assert.equal(byPort[String(UP_GOOD)].enabled, true);
   assert.equal(byPort[String(UP_EMPTY)].enabled, true);
+  assert.equal(byPort[String(UP_BAD)].enabled, true, 'no kill switch at 100 any more');
   assert.equal(goodCount > 0 && emptyCount > 0 && badCount > 0, true, 'all three upstreams were really contacted');
 
-  /* fan-out order is ascending priority */
+  /* fan-out order is ascending priority (low = best/best contacted first) */
   const order = health.fanOutOrder.map((x) => x.priority);
   for (let i = 1; i < order.length; i++) assert.ok(order[i - 1] <= order[i], 'fanOutOrder must be ascending priority');
   console.log('[4] fan-out order now:', JSON.stringify(health.fanOutOrder.map((x) => [x.url.match(/:(\d+)\//)[1], x.priority])));
 
-  /* the good tracker is now contacted before the bad one in the same batch */
   const sorted = health.trackers.slice().sort((a, b) => a.priority - b.priority).map((t) => t.url.match(/:(\d+)\//)[1]);
   console.log('[5] sorted order:', JSON.stringify(sorted));
   assert.equal(sorted[0], String(UP_GOOD), 'best tracker is first in fan-out');
+  assert.equal(sorted[sorted.length - 1], String(UP_BAD), 'worst tracker is last in fan-out');
 
   console.log('\n[verify] OK: priority ordering and deltas work against real upstreams');
   cleanup(0);

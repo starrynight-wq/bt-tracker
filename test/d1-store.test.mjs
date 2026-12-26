@@ -115,13 +115,13 @@ test('D1Store round-trips trackers, alerts and subscription state', async () => 
   const store = new D1Store({ db });
   await store.ensureSchema();
 
-  await store.putTracker('http://a/announce', { url: 'http://a/announce', enabled: true, priority: 47 });
-  await store.putTracker('http://b/announce', { url: 'http://b/announce', enabled: true, priority: 50 });
+  await store.putTracker('http://a/announce', { url: 'http://a/announce', enabled: true, priority: 2 });
+  await store.putTracker('http://b/announce', { url: 'http://b/announce', enabled: true, priority: 1 });
   const trackers = await store.getTrackers();
   assert.equal(trackers.size, 2);
-  assert.equal(trackers.get('http://a/announce').priority, 47);
+  assert.equal(trackers.get('http://a/announce').priority, 2);
 
-  await store.putTrackers(new Map([['http://c/announce', { url: 'http://c/announce', enabled: true, priority: 52 }]]));
+  await store.putTrackers(new Map([['http://c/announce', { url: 'http://c/announce', enabled: true, priority: 5 }]]));
   assert.equal((await store.getTrackers()).size, 3);
 
   await store.putAlert('cpu', { id: 'cpu', metric: 'torrents', threshold: 10 });
@@ -140,7 +140,7 @@ test('D1Store works end-to-end as the tracker backend (announce + priority updat
   await store.ensureSchema();
 
   const url = 'http://good.example/announce';
-  await store.putTracker(url, { url, enabled: true, addedAt: Date.now(), priority: 50 });
+  await store.putTracker(url, { url, enabled: true, addedAt: Date.now(), priority: 1 });
 
   const adapter = {
     maxUpstreamsPerCall: 40,
@@ -166,5 +166,5 @@ test('D1Store works end-to-end as the tracker backend (announce + priority updat
   assert.equal(peer.ip, '203.0.113.9');
 
   const cfg = (await store.getTrackers()).get(url);
-  assert.equal(cfg.priority, 47, 'peer-returning tracker improved by 3');
+  assert.equal(cfg.priority, 2, 'peer-returning tracker: 1 + 1');
 });

@@ -52,6 +52,12 @@ export const DELETE_AFTER_MS = 180 * 24 * 60 * 60 * 1000;        // 180 days
 
 /** Cap stored event timestamps so a tracker record cannot grow without bound. */
 const MAX_STORED_EVENTS = 50;
+/**
+ * Two long-term marks closer together than this are treated as the same event.
+ * Protects the daily 5% prune from double-counting when several isolates handle
+ * the first request of the day concurrently (or an admin re-runs maintenance).
+ */
+const LONGTERM_MARK_DEDUPE_MS = 60 * 60 * 1000;
 
 export const HEALTH_STATE = {
   OK: 'ok',
@@ -243,6 +249,53 @@ export function recordOutcome(prevHealth, outcome, now = Date.now(), detail = {}
   }
 
   return { health, changed: true, transition: null };
+}
+
+/**
+ * Force a tracker into LONG-TERM UNAVAILABLE (used by the daily 5% pruning).
+ *
+ * This is a first-class "long-term mark": it lands in `longtermMarks`, so the
+ * rule "3 long-term marks within 180 days -> stopped service" still applies.
+ *
+ * Returns { health, changed, transition }.
+ */
+export function markLongtermUnavailable(prevHealth, now = Date.now(), detail = {}) {
+  const health = { ...emptyHealth(), ...(prevHealth || {}) };
+  health.failureTimes = prune(health.failureTimes, now, FAILURE_WINDOW_MS);
+  health.tempMarks = prune(health.tempMarks, now, TEMP_MARK_WINDOW_MS);
+  health.longtermMarks = prune(health.longtermMarks, now, LONGTERM_MARK_WINDOW_MS);
+
+  if (health.state === HEALTH_STATE.STOPPED) {
+    return { health, changed: false, transition: null };
+  }
+
+  const recentMark = health.longtermMarks.reduce((max, t) => (t > max ? t : max), 0);
+  /*
+   * Deduplicate so a daily prune cannot count twice (e.g. several isolates
+   * handling the first request of the day concurrently):
+   *   - when the caller identifies the day, the same day is always a duplicate
+   *     (even if it is just after midnight, shortly after yesterday's prune);
+   *   - otherwise fall back to a one-hour proximity window.
+   */
+  const duplicate = detail.day
+    ? health.lastMarkDay === detail.day
+    : (recentMark > 0 && now - recentMark < LONGTERM_MARK_DEDUPE_MS);
+  if (!duplicate) {
+    health.longtermMarks = prune([...health.longtermMarks, now], now, LONGTERM_MARK_WINDOW_MS);
+    if (detail.day) health.lastMarkDay = detail.day;
+  }
+  health.state = HEALTH_STATE.LONGTERM_UNAVAILABLE;
+  health.unavailableUntil = now + LONGTERM_UNAVAILABLE_MS;
+  if (detail.reason) health.lastError = String(detail.reason).slice(0, 200);
+  health.lastErrorKind = detail.kind || 'daily_prune';
+
+  if (health.longtermMarks.length >= LONGTERM_MARK_THRESHOLD) {
+    health.state = HEALTH_STATE.STOPPED;
+    health.unavailableUntil = now + DELETE_AFTER_MS;
+    health.deleteAfter = now + DELETE_AFTER_MS;
+    return { health, changed: true, transition: 'stopped' };
+  }
+  return { health, changed: true, transition: 'longterm_unavailable' };
 }
 
 /**

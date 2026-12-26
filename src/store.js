@@ -118,6 +118,23 @@ export class Store {
   async _readSyncDocument() { return null; }
   async _writeSyncDocument() { return undefined; }
 
+  /*
+   * Generic small key/value metadata (JSON values), used for low-frequency
+   * bookkeeping such as the daily priority-prune marker. Backends override the
+   * two primitives below.
+   */
+  async getMeta(name) {
+    const raw = await this._readMetaDocument(name);
+    if (!raw) return null;
+    try { return JSON.parse(raw); } catch { return null; }
+  }
+  async setMeta(name, value) {
+    await this._writeMetaDocument(name, JSON.stringify(value));
+    return value;
+  }
+  async _readMetaDocument() { return null; }
+  async _writeMetaDocument() { return undefined; }
+
   /* Usage alerts (optional) */
   async getAlerts() { return new Map(); }
   async putAlert(id, config) { return undefined; }
@@ -144,6 +161,7 @@ export class MemoryStore extends Store {
     this._trackers = new Map();
     this._alerts = new Map();
     this._syncState = null;
+    this._meta = new Map();
   }
 
   async getTorrents() {
@@ -178,6 +196,8 @@ export class MemoryStore extends Store {
 
   async _readSyncDocument() { return this._syncState; }
   async _writeSyncDocument(raw) { this._syncState = raw; }
+  async _readMetaDocument(name) { return this._meta.has(name) ? this._meta.get(name) : null; }
+  async _writeMetaDocument(name, raw) { this._meta.set(name, raw); }
 }
 
 /* ------------------------------------------------------------------ */
@@ -536,6 +556,17 @@ export class KvStore extends Store {
   async _writeSyncDocument(raw) {
     if (!this._trackersNS) return;
     await this._trackersNS.put(this._syncKey, raw);
+  }
+
+  /* Metadata slots: one dedicated KV key each, namespaced under bt:__meta__: . */
+  async _readMetaDocument(name) {
+    if (!this._trackersNS) return null;
+    const raw = await this._trackersNS.get(this._prefix + '__meta__:' + name);
+    return raw === undefined ? null : raw;
+  }
+  async _writeMetaDocument(name, raw) {
+    if (!this._trackersNS) return;
+    await this._trackersNS.put(this._prefix + '__meta__:' + name, raw);
   }
 }
 

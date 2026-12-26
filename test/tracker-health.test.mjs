@@ -17,7 +17,8 @@ import {
   isTrackerAvailable,
   recordOutcome,
   maintainHealth,
-  describeHealth
+  describeHealth,
+  markLongtermUnavailable
 } from '../src/tracker-health.js';
 
 const HOUR = 60 * 60 * 1000;
@@ -315,6 +316,56 @@ test('maintainHealth keeps a stopped tracker during its 180-day grace period', (
 /* ---------------------------------------------------------------- */
 /* describeHealth (dashboard labels)                                 */
 /* ---------------------------------------------------------------- */
+
+/* ---------------------------------------------------------------- */
+/* markLongtermUnavailable (daily 5% prune)                          */
+/* ---------------------------------------------------------------- */
+
+test('markLongtermUnavailable sets a 30-day long-term penalty and records a mark', () => {
+  const { health, transition } = markLongtermUnavailable(emptyHealth(), T0, { reason: 'daily prune' });
+  assert.equal(health.state, HEALTH_STATE.LONGTERM_UNAVAILABLE);
+  assert.equal(transition, 'longterm_unavailable');
+  assert.equal(health.unavailableUntil, T0 + 30 * DAY);
+  assert.equal(health.longtermMarks.length, 1);
+  assert.equal(health.lastErrorKind, 'daily_prune');
+
+  assert.equal(isTrackerAvailable({ url: 'u', enabled: true, health }, T0 + 29 * DAY), false);
+  assert.equal(isTrackerAvailable({ url: 'u', enabled: true, health }, T0 + 31 * DAY), true);
+});
+
+test('markLongtermUnavailable escalates to stopped service after 3 marks in 180 days', () => {
+  let health = markLongtermUnavailable(emptyHealth(), T0).health;
+  health = markLongtermUnavailable(health, T0 + 10 * DAY).health;
+  assert.equal(health.state, HEALTH_STATE.LONGTERM_UNAVAILABLE);
+  const third = markLongtermUnavailable(health, T0 + 20 * DAY);
+  assert.equal(third.health.state, HEALTH_STATE.STOPPED);
+  assert.equal(third.health.longtermMarks.length, 3);
+  assert.equal(third.health.deleteAfter, T0 + 20 * DAY + 180 * DAY);
+});
+
+test('markLongtermUnavailable deduplicates marks within one hour', () => {
+  const first = markLongtermUnavailable(emptyHealth(), T0).health;
+  assert.equal(first.longtermMarks.length, 1);
+  // concurrent "first request of the day" in another isolate
+  const second = markLongtermUnavailable(first, T0 + 5 * 60 * 1000).health;
+  assert.equal(second.longtermMarks.length, 1, 'same-day duplicates must not count twice');
+  assert.equal(second.unavailableUntil, T0 + 5 * 60 * 1000 + 30 * DAY, 'cooldown is refreshed');
+
+  // a genuinely new mark a day later counts
+  const third = markLongtermUnavailable({ ...second, state: HEALTH_STATE.OK }, T0 + 2 * DAY).health;
+  assert.equal(third.longtermMarks.length, 2);
+});
+
+test('markLongtermUnavailable deduplicates by explicit day label across midnight', () => {
+  const first = markLongtermUnavailable(emptyHealth(), T0, { day: '2026-12-25' }).health;
+  assert.equal(first.longtermMarks.length, 1);
+  // same calendar day (even ~10 minutes later, crossing no midnight here)
+  const dup = markLongtermUnavailable(first, T0 + 10 * 60 * 1000, { day: '2026-12-25' }).health;
+  assert.equal(dup.longtermMarks.length, 1);
+  // next day, only 15 minutes later in wall-clock terms -> a new mark
+  const nextDay = markLongtermUnavailable({ ...dup, state: HEALTH_STATE.OK }, T0 + 15 * 60 * 1000, { day: '2026-12-26' }).health;
+  assert.equal(nextDay.longtermMarks.length, 2);
+});
 
 test('describeHealth reports state, label and availability', () => {
   const ok = describeHealth({ url: 'u', enabled: true, health: emptyHealth() }, T0);

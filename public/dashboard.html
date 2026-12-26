@@ -152,8 +152,9 @@
       7 天内 3 次暂时不可用 → 长期不可用（30 天不请求）；
       180 天内 3 次长期不可用 → 停止服务（禁用，180 天后删除）。
       <br>「无合规响应」包括 4xx/5xx、超时、无法解析、不可达；<b>不</b>包括「返回合法但无 peer」或「要求稍后再试」。
-      <br><b>优先级</b>：每个 tracker 初始 50（范围 1–100），每次客户端请求按优先级<b>从低到高</b>扇出；
-      返回 peer → −3，合法但无 peer → −1，无合规结果 → +2；<b>达到 100 自动禁用</b>。
+      <br><b>优先级</b>：每个 tracker 初始 1（范围 1–100），每次客户端请求按优先级<b>从低到高</b>扇出；
+      返回 peer → +1，合法但无 peer → +2，无合规结果 → +5；达到 100 <b>不再直接禁用</b>。
+      <br><b>每日首个请求</b>：将昨日优先级最大的 <b>5%</b>（边界同值一并）标记为<b>长期不可用</b>，然后把所有 tracker 优先级重置为 1。
       「除 tracker 外的所有连接优先级固定为 0」，不参与此处调度。
     </p>
     <div id="upstreamHealthSummary" class="bulk-hint"></div>
@@ -330,16 +331,18 @@ async function loadUpstreamHealth() {
   const summaryEl = document.getElementById('upstreamHealthSummary');
   try {
     const r = await api('/admin/upstreams/health');
-    const items = (r.trackers || []).filter((t) => t.state !== 'ok' || !t.available || t.priority !== 50);
+    const items = (r.trackers || []).filter((t) => t.state !== 'ok' || !t.available || t.priority !== 1);
     const by = r.byState || {};
     const byBand = r.byPriorityBand || {};
+    const daily = r.dailyPrune || null;
     summaryEl.textContent =
       `共 ${r.count} 个上游 · 正常 ${by.ok || 0} · 暂时不可用 ${by.temporarily_unavailable || 0}` +
       ` · 长期不可用 ${by.longterm_unavailable || 0} · 停止服务 ${by.stopped || 0}` +
-      ` ｜ 优先级：高 ${byBand.high || 0} · 正常 ${byBand.normal || 0} · 低 ${byBand.low || 0} · 已禁用 ${byBand.disabled || 0}`;
+      ` ｜ 优先级：高 ${byBand.high || 0} · 正常 ${byBand.normal || 0} · 低 ${byBand.low || 0} · 顶格 ${byBand.max || 0}` +
+      (daily && daily.day ? ` ｜ 上次每日清理：${daily.day}，标记 ${daily.pruned || 0} 个（阈值 ${daily.threshold || '-'}）` : '');
 
     if (items.length === 0) {
-      listEl.innerHTML = '<div class="empty">所有上游目前均正常（优先级均为 50）。</div>';
+      listEl.innerHTML = '<div class="empty">所有上游目前均正常（优先级均为 1）。</div>';
       return;
     }
     items.sort((a, b) => a.priority - b.priority || (a.state === b.state ? 0 : a.state === 'ok' ? 1 : -1));
@@ -349,7 +352,7 @@ async function loadUpstreamHealth() {
       const when = t.state === 'stopped'
         ? (t.deleteAfter ? '删除于 ' + new Date(t.deleteAfter).toLocaleDateString() : '-')
         : (t.unavailableUntil ? (t.available ? '可重试' : '恢复于 ' + new Date(t.unavailableUntil).toLocaleString()) : '-');
-      const prioCls = t.priority <= 20 ? 'badge-ok' : (t.priority >= 100 ? 'badge-bad' : 'badge-warn');
+      const prioCls = t.priority <= 10 ? 'badge-ok' : (t.priority >= 100 ? 'badge-bad' : 'badge-warn');
       html += `<tr>
         <td><span class="hash" title="${t.url}">${t.url.length > 60 ? t.url.slice(0, 57) + '...' : t.url}</span></td>
         <td><span class="badge ${prioCls}">${t.priority}</span></td>
@@ -369,7 +372,7 @@ async function loadUpstreamHealth() {
 }
 
 async function resetPriorities() {
-  if (!confirm('将所有 tracker 的优先级重置为 50，并重新启用被优先级规则禁用的 tracker。确定继续？')) return;
+  if (!confirm('将所有 tracker 的优先级重置为 1。确定继续？')) return;
   try {
     const r = await api('/admin/upstreams/priorities/reset', { method: 'POST' });
     toast(`已重置 ${r.count || 0} 个 tracker 的优先级`);
@@ -463,8 +466,8 @@ async function loadTrackers() {
     for (const tr of trs) {
       const enabledCls = tr.enabled ? 'badge-ok' : 'badge-bad';
       const enabledTxt = tr.enabled ? '启用' : '禁用';
-      const priority = Number.isFinite(Number(tr.priority)) ? Number(tr.priority) : 50;
-      const prioCls = priority <= 20 ? 'badge-ok' : (priority >= 100 ? 'badge-bad' : 'badge-warn');
+      const priority = Number.isFinite(Number(tr.priority)) ? Number(tr.priority) : 1;
+      const prioCls = priority <= 10 ? 'badge-ok' : (priority >= 100 ? 'badge-bad' : 'badge-warn');
       const urlDisplay = tr.url.length > 70 ? tr.url.slice(0, 67) + '...' : tr.url;
       const todayBadge = !tr.enabled
         ? '<span class="badge badge-warn">—</span>'

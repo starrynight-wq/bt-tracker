@@ -115,6 +115,10 @@ const server = createServer(async (req, res) => {
         /* Lazy availability maintenance: expire cooldowns / delete stopped trackers. */
         tracker.maintainUpstreamHealth().catch(() => {});
       }
+      /*
+       * Daily priority checkpoint is run by tracker.handleRequest() below for
+       * /announce, /scrape and /stats alike (idempotent once per day).
+       */
       // Build a Request-like object for tracker.handleRequest
       const fakeReq = { url: url.toString() };
       const response = await tracker.handleRequest(fakeReq, {

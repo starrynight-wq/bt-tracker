@@ -1,38 +1,57 @@
 /*
  * Upstream tracker fan-out priority.
  *
- * Product rules:
- *   - every tracker starts at priority 50; valid range 1..100
+ * Product rules (updated):
+ *   - every tracker starts at priority 1; valid range 1..100
  *   - every OTHER connection type has a fixed priority of 0 and is not managed
  *     here (they are not part of the tracker fan-out order)
  *   - on any incoming client connection we fan out to trackers ordered by
  *     priority from LOW to HIGH (lower number = contacted earlier)
- *   - tracker returned peers on the previous attempt:   priority -3
- *   - tracker returned a conforming answer without peers: priority -1
- *   - tracker produced no conforming result (the health-failure set):
- *     priority +2, and when priority reaches 100 the tracker is disabled
+ *   - tracker returned peers on the previous attempt:        priority +1
+ *   - tracker returned a conforming answer without peers:    priority +2
+ *   - tracker produced no conforming result:                 priority +5
+ *   - there is NO automatic disable at 100 any more.
+ *
+ * Daily pruning (replaces the old "disable at 100"):
+ *   On the FIRST request of each day, the trackers whose priority is in the
+ *   largest 5% of yesterday's values are marked LONG-TERM UNAVAILABLE (ties at
+ *   the 5% boundary are included too). Afterwards EVERY tracker's priority is
+ *   reset to 1. See selectDailyWorst().
  *
  * Priority is deliberately separate from the health state machine in
  * tracker-health.js: health decides *whether* a tracker may be contacted at all
  * (cooldowns / stop / delete), priority decides *in which order* the surviving
- * trackers are tried when a single announce cannot cover the whole list.
+ * trackers are tried and which ones get pruned by the daily 5% rule.
  */
 
 /** Priority given to every non-tracker connection (fixed, not managed here). */
 export const NON_TRACKER_PRIORITY = 0;
-/** Initial priority for a newly added tracker. */
-export const INITIAL_PRIORITY = 50;
+/** Initial priority for a newly added tracker and the value after each daily reset. */
+export const INITIAL_PRIORITY = 1;
 export const MIN_PRIORITY = 1;
 export const MAX_PRIORITY = 100;
 
-/** Deltas applied after one attempt. */
-export const PEER_RETURN_DELTA = -3;
-export const VALID_NO_PEER_DELTA = -1;
-export const INVALID_DELTA = 2;
+/** Deltas applied after one attempt (higher = worse). */
+export const PEER_RETURN_DELTA = 1;
+export const VALID_NO_PEER_DELTA = 2;
+export const INVALID_DELTA = 5;
 export const NEUTRAL_DELTA = 0;
 
-/** Priority at which a tracker is disabled automatically. */
-export const DISABLE_PRIORITY = MAX_PRIORITY;
+/** Share of the worst trackers pruned on the first request of a new day. */
+export const DAILY_PRUNE_RATIO = 0.05;
+/**
+ * Safety valve for the "ties at the boundary are included" rule.
+ *
+ * Priorities are small integers, so on a large tracker list many trackers can
+ * share the same score (e.g. every tracker contacted once has priority 2). A
+ * literal tie-inclusive selection would then mark hundreds of healthy trackers
+ * as long-term unavailable in one day. When the tie group is larger than
+ * k * this factor, we fall back to selecting exactly k trackers (deterministic
+ * tie-break) so a single day can never wipe out a large share of the list.
+ *
+ * Set to 0 to disable the protection and always include every tie.
+ */
+export const DAILY_PRUNE_TIE_MAX_FACTOR = 2;
 
 export const PRIORITY_OUTCOME = {
   PEERS: 'peers',       // conforming answer that carried peers
@@ -52,10 +71,9 @@ export function clampPriority(value) {
 /**
  * Classify one upstream batch result for the priority rules.
  *
- * Note the distinction the product owner explicitly asked for:
- *   "returned a valid response without peers" -> -1 (not a failure)
- *   "returned a protocol-level retry/later answer" -> also valid (-1)
- *   only real transport/format failures get +2.
+ *   valid response without peers   -> VALID   (+2)
+ *   protocol-level "retry later"   -> VALID   (+2) — the tracker answered
+ *   transport/web/format failure   -> INVALID (+5)
  */
 export function classifyPriorityOutcome(result) {
   if (!result || typeof result !== 'object') return PRIORITY_OUTCOME.NEUTRAL;
@@ -88,21 +106,15 @@ export function priorityDelta(outcome) {
 /**
  * Apply one attempt to a tracker's priority.
  *
- * Returns { priority, changed, disabled } where `disabled` is true when the
- * tracker just reached DISABLE_PRIORITY and must be switched off.
+ * Returns { priority, changed }. Priorities never disable a tracker any more;
+ * the ceiling is only a clamp so the daily ranking stays bounded.
  */
 export function applyPriority(prevPriority, outcome) {
   const current = clampPriority(prevPriority === undefined || prevPriority === null ? INITIAL_PRIORITY : prevPriority);
   const delta = priorityDelta(outcome);
-  if (delta === 0) return { priority: current, changed: false, disabled: false };
-
-  // The ceiling is a kill switch, so do not clamp a would-be-overflow back down.
-  const nextRaw = current + delta;
-  if (nextRaw >= DISABLE_PRIORITY) {
-    return { priority: DISABLE_PRIORITY, changed: nextRaw !== current, disabled: true };
-  }
-  const next = clampPriority(nextRaw);
-  return { priority: next, changed: next !== current, disabled: false };
+  if (delta === 0) return { priority: current, changed: false };
+  const next = clampPriority(current + delta);
+  return { priority: next, changed: next !== current };
 }
 
 /** Lower number = earlier in the fan-out order. */
@@ -122,11 +134,59 @@ export function orderByPriority(urls, getCfg) {
     .map((entry) => entry.url);
 }
 
-/** Bucket helper for the dashboard. */
+/**
+ * Select the trackers the daily rule turns into LONG-TERM UNAVAILABLE.
+ *
+ * Pool: trackers that actually produced a score, i.e. priority > INITIAL.
+ * Trackers that were never contacted stay at 1 and must never be pruned —
+ * otherwise a day without announces would flag every tracker as worst.
+ *
+ * k = ceil(pool * ratio) — for 1242 evaluated trackers that is 63.
+ * The threshold is the k-th largest priority; every tracker with a priority
+ * >= threshold is selected, so ties at the 5% boundary are included.
+ *
+ * Safety valve: if the tie group would exceed k * DAILY_PRUNE_TIE_MAX_FACTOR,
+ * only the top k are selected (deterministic fallback). Without this, a large
+ * list where most trackers share the same integer score would flag most of the
+ * list as worst on the very first day.
+ *
+ * Returns { selected: [{url, priority}], threshold, k, poolSize, tieCapped }.
+ */
+export function selectDailyWorst(trackers, {
+  ratio = DAILY_PRUNE_RATIO,
+  tieMaxFactor = DAILY_PRUNE_TIE_MAX_FACTOR
+} = {}) {
+  const pool = [];
+  for (const [url, cfg] of trackers) {
+    if (!cfg) continue;
+    const priority = clampPriority(cfg.priority);
+    if (priority <= INITIAL_PRIORITY) continue; // never contacted -> keep
+    pool.push({ url, priority });
+  }
+  if (pool.length === 0) return { selected: [], threshold: 0, k: 0, poolSize: 0, tieCapped: false };
+
+  pool.sort((a, b) => (b.priority - a.priority) || (a.url < b.url ? -1 : a.url > b.url ? 1 : 0));
+  const k = Math.max(1, Math.ceil(pool.length * ratio));
+  const threshold = pool[Math.min(k, pool.length) - 1].priority;
+  const tied = pool.filter((p) => p.priority >= threshold);
+
+  const cap = tieMaxFactor > 0 ? Math.max(k, Math.ceil(k * tieMaxFactor)) : Number.POSITIVE_INFINITY;
+  if (tied.length > cap) {
+    /*
+     * Huge tie group: keep the literal "worst k" (already sorted by priority
+     * desc, then URL for determinism). Better to prune 5% than to prune 50% of
+     * a healthy list just because every score is identical.
+     */
+    return { selected: pool.slice(0, k), threshold, k, poolSize: pool.length, tieCapped: true };
+  }
+  return { selected: tied, threshold, k, poolSize: pool.length, tieCapped: false };
+}
+
+/** Bucket helper for the dashboard (1 = best, 100 = worst). */
 export function priorityBand(priority) {
   const p = clampPriority(priority);
-  if (p <= 20) return 'high';
-  if (p <= 60) return 'normal';
+  if (p <= 10) return 'high';
+  if (p <= 40) return 'normal';
   if (p < MAX_PRIORITY) return 'low';
-  return 'disabled';
+  return 'max';
 }
